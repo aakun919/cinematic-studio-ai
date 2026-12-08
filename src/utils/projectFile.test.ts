@@ -131,3 +131,58 @@ describe('Task 14 — store の復元アクション', () => {
     assert.equal(initialState.projectRestored, false);
   });
 });
+
+describe('Package 5 — ProjectFile v2 (analyses)', () => {
+  const beatAnalysis = {
+    id: 'beat-1', mediaId: 'media-local-1', engine: 'librosa.beat_track',
+    tempoBpm: 117.454, beatTimes: [0.5, 1.0, 1.5], createdAt: 42,
+  };
+  const transcriptAnalysis = {
+    id: 'tr-1', mediaId: 'media-local-1', engine: 'whisperx small', language: 'ja',
+    cues: [{ id: 'cue-1', start: 1, end: 2, text: 'あ', words: [{ text: 'あ', start: 1, end: 2 }] }],
+    createdAt: 43,
+  };
+
+  it('v1 ファイルは analyses 空で v2 へ移行する', () => {
+    const v2 = serializeProject(editedState(), 999);
+    const { analyses: _dropped, ...rest } = v2;
+    const v1 = { ...rest, version: 1 };
+    const parsed = parseProjectFile(v1);
+    assert.ok(parsed);
+    assert.equal(parsed.version, PROJECT_FILE_VERSION);
+    assert.deepEqual(parsed.analyses, { beats: [], transcripts: [] });
+  });
+
+  it('v2 の analyses が往復で保持される', () => {
+    const state: EditorState = {
+      ...editedState(),
+      analyses: { beats: [beatAnalysis], transcripts: [transcriptAnalysis] },
+    };
+    const parsed = parseProjectFile(serializeProject(state, 1000));
+    assert.ok(parsed);
+    assert.deepEqual(parsed.analyses.beats, [beatAnalysis]);
+    assert.deepEqual(parsed.analyses.transcripts, [transcriptAnalysis]);
+    const slice = projectToStateSlice(parsed);
+    assert.deepEqual(slice.analyses.beats, [beatAnalysis]);
+  });
+
+  it('不正な analyses 要素だけが落ちる', () => {
+    const file = serializeProject(editedState(), 1000);
+    const dirty = {
+      ...file,
+      analyses: {
+        beats: [beatAnalysis, { id: 3 }, { ...beatAnalysis, beatTimes: ['x'] }],
+        transcripts: [transcriptAnalysis, { id: 'bad', cues: 'nope' }],
+      },
+    };
+    const parsed = parseProjectFile(dirty);
+    assert.ok(parsed);
+    assert.deepEqual(parsed.analyses.beats, [beatAnalysis]);
+    assert.deepEqual(parsed.analyses.transcripts, [transcriptAnalysis]);
+  });
+
+  it('v3 は読み込まない', () => {
+    const file = serializeProject(editedState(), 1000);
+    assert.equal(parseProjectFile({ ...file, version: 3 }), null);
+  });
+});

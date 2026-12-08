@@ -1,0 +1,29 @@
+{
+ "estimated_tempo_bpm": 117.454,
+ "ground_truth_bpm": 120.0,
+ "beat_times": [
+  1.0217,
+  1.5325,
+  2.0201,
+  2.531,
+  3.0186,
+  3.5294,
+  4.0171,
+  4.5279,
+  5.0155,
+  5.5263
+ ],
+ "onset_times": [
+  0.209,
+  0.4644,
+  0.743,
+  0.9752,
+  1.2307,
+  1.4629,
+  1.7415,
+  1.9737,
+  2.2523,
+  2.4613
+ ],
+ "method": "librosa.beat.beat_track(onset_envelope=onset_strength, sr=22050, units=time), librosa default start_bpm=120"
+}

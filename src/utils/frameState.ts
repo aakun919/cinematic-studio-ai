@@ -18,6 +18,7 @@
 import type { Clip, Keyframe, Track, Transition } from '../types.ts';
 import { getInterpolatedClipValues, type InterpolatedClipValues } from './interpolation.ts';
 import { fadeGainAt } from './audioEngine.ts';
+import { activeWordIndexAt } from './subtitles.ts';
 
 // ── 色補正フィルター (PreviewPanel の filterStyle と同一式) ─────
 
@@ -61,6 +62,11 @@ export interface TextLayerState {
   values: InterpolatedClipValues;
   /** プレビュー同様、テキストはキーフレーム opacity のみ (フェードは適用しない) */
   opacity: number;
+  /**
+   * 字幕クリップで発話中のトークン index (Package 5)。
+   * clip.subtitleWords がない通常テキスト、または該当なしは -1。
+   */
+  activeWordIndex: number;
 }
 
 export interface FrameState {
@@ -158,10 +164,18 @@ export function computeFrameState(
   }
 
   let text: TextLayerState | null = null;
-  const textClip = clipAt(textTrack, time);
+  // 字幕クリップは通常タイトルより優先する (重なった場合に字幕が隠れないため)
+  const subtitleClip = textTrack?.clips.find(c =>
+    c.subtitleCueId && time >= c.startTime && time <= c.startTime + c.duration);
+  const textClip = subtitleClip ?? clipAt(textTrack, time);
   if (textClip && textClip.text) {
     const values = getInterpolatedClipValues(textClip, time, keyframes);
-    text = { clip: textClip, values, opacity: Math.max(0, Math.min(1, values.opacity)) };
+    text = {
+      clip: textClip,
+      values,
+      opacity: Math.max(0, Math.min(1, values.opacity)),
+      activeWordIndex: activeWordIndexAt(textClip.subtitleWords, time - textClip.startTime),
+    };
   }
 
   return { time, primary, next, dipToBlack, text, transition, transitionProgress: progress };

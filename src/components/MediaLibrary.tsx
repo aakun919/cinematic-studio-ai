@@ -5,6 +5,7 @@ import { useEditorStore } from '../store.ts';
 import type { MediaItem, MediaType, SortBy } from '../types.ts';
 import { processMediaFile, revokeMediaUrl } from '../utils/mediaManager.ts';
 import { mediaStorage } from '../utils/mediaStorage.ts';
+import { parseBeatsJson, parseSrt, parseTranscriptJson } from '../utils/analysisImport.ts';
 
 // ── ユーティリティ ────────────────────────────────────────────
 
@@ -313,7 +314,7 @@ const SORT_OPTIONS: { value: SortBy; label: string }[] = [
 
 export function MediaLibrary() {
   const { state, dispatch } = useEditorStore();
-  const { mediaItems, activeMediaTab, mediaSearch, mediaSortBy } = state;
+  const { mediaItems, activeMediaTab, mediaSearch, mediaSortBy, analyses } = state;
 
   const [selectedMediaId, setSelectedMediaId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
@@ -321,6 +322,63 @@ export function MediaLibrary() {
   const [importStatus, setImportStatus] = useState<{ message: string; type: 'info' | 'error' | 'success' } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const analysisJsonInputRef = useRef<HTMLInputElement>(null);
+  const srtInputRef = useRef<HTMLInputElement>(null);
+
+  // ── 音声解析の取込 (Package 5) ──────────────────────────────
+  // 対象素材: 選択中の音声/動画、なければ最初の音声素材
+  const analysisTargetMedia = useMemo(() => {
+    const selected = mediaItems.find(m => m.id === selectedMediaId);
+    if (selected && (selected.type === 'audio' || selected.type === 'video')) return selected;
+    return mediaItems.find(m => m.type === 'audio') ?? null;
+  }, [mediaItems, selectedMediaId]);
+
+  const showAnalysisStatus = (message: string, type: 'info' | 'error' | 'success') => {
+    setImportStatus({ message, type });
+    setTimeout(() => setImportStatus(null), 4500);
+  };
+
+  const handleAnalysisJson = async (file: File) => {
+    const target = analysisTargetMedia;
+    if (!target) {
+      showAnalysisStatus('解析の対象になる音声素材がありません。先に音声ファイルを取り込んでください。', 'error');
+      return;
+    }
+    try {
+      const raw: unknown = JSON.parse(await file.text());
+      const isBeats = typeof raw === 'object' && raw !== null && Array.isArray((raw as { beat_times?: unknown }).beat_times);
+      if (isBeats) {
+        const analysis = parseBeatsJson(raw, target.id);
+        if (!analysis) throw new Error('ビート列を読み取れませんでした');
+        dispatch({ type: 'IMPORT_BEAT_ANALYSIS', analysis });
+        showAnalysisStatus(`ビート解析を取り込みました（${analysis.beatTimes.length}拍 / ${analysis.tempoBpm.toFixed(1)} BPM）`, 'success');
+      } else {
+        const analysis = parseTranscriptJson(raw, target.id);
+        if (!analysis) throw new Error('文字起こしを読み取れませんでした');
+        dispatch({ type: 'IMPORT_TRANSCRIPT_ANALYSIS', analysis });
+        showAnalysisStatus(`文字起こしを取り込みました（字幕${analysis.cues.length}件）`, 'success');
+      }
+    } catch (err) {
+      showAnalysisStatus(`解析JSONの取込に失敗しました: ${err instanceof Error ? err.message : '不明なエラー'}`, 'error');
+    }
+  };
+
+  const handleSrtFile = async (file: File) => {
+    const target = analysisTargetMedia;
+    if (!target) {
+      showAnalysisStatus('解析の対象になる音声素材がありません。先に音声ファイルを取り込んでください。', 'error');
+      return;
+    }
+    const analysis = parseSrt(await file.text(), target.id);
+    if (!analysis) {
+      showAnalysisStatus('SRTを読み取れませんでした', 'error');
+      return;
+    }
+    dispatch({ type: 'IMPORT_TRANSCRIPT_ANALYSIS', analysis });
+    showAnalysisStatus(`SRTを取り込みました（字幕${analysis.cues.length}件）`, 'success');
+  };
+
+  const mediaNameOf = (mediaId: string) => mediaItems.find(m => m.id === mediaId)?.name ?? mediaId;
 
   // 初回マウント時に IndexedDB 内の実メディアBlobから ObjectURL を再生成して復元
   useEffect(() => {
@@ -378,16 +436,19 @@ export function MediaLibrary() {
 
   // ファイル読込処理の共通ハンドラ
   const handleImportFiles = async (files: FileList | File[]) => {
-    if (!files || files.length === 0) return;
+    // FileList は生きた参照で、input.value='' で空になるため先に配列へ写す
+    // (写さないと非同期処理中に2件目以降が消える)
+    const fileArray = Array.from(files ?? []);
+    if (fileArray.length === 0) return;
 
-    setImportStatus({ message: `Importing ${files.length} file(s)...`, type: 'info' });
+    setImportStatus({ message: `Importing ${fileArray.length} file(s)...`, type: 'info' });
 
     let successCount = 0;
     let failCount = 0;
     const errors: string[] = [];
 
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
+    for (let i = 0; i < fileArray.length; i++) {
+      const file = fileArray[i];
       const result = await processMediaFile(file);
       if (result.success && result.item) {
         dispatch({ type: 'ADD_MEDIA_ITEM', item: result.item });
@@ -458,7 +519,7 @@ export function MediaLibrary() {
         ref={fileInputRef}
         type="file"
         multiple
-        accept="video/mp4,video/quicktime,video/webm,image/jpeg,image/png,image/webp,image/gif,audio/mp3,audio/wav,audio/aac,audio/m4a,audio/ogg"
+        accept="video/mp4,video/quicktime,video/webm,image/jpeg,image/png,image/webp,image/gif,audio/mpeg,audio/mp3,audio/wav,audio/aac,audio/m4a,audio/ogg,.mp3,.wav,.m4a,.ogg"
         style={{ display: 'none' }}
         onChange={handleFileInputChange}
       />
@@ -538,6 +599,92 @@ export function MediaLibrary() {
           {importStatus.message}
         </div>
       )}
+
+      {/* 音声解析 (Package 5: 音ハメ・字幕) */}
+      <div className="analysis-panel">
+        <div className="analysis-panel-header">
+          <span>音声解析（音ハメ・字幕）</span>
+          <span className="analysis-panel-target">
+            対象: {analysisTargetMedia ? analysisTargetMedia.name : 'なし'}
+          </span>
+        </div>
+        <div className="analysis-panel-actions">
+          <button
+            className="tb-btn analysis-btn"
+            onClick={() => analysisJsonInputRef.current?.click()}
+            title="librosa / WhisperX の解析JSONを取り込む"
+          >
+            解析JSON取込
+          </button>
+          <button
+            className="tb-btn analysis-btn"
+            onClick={() => srtInputRef.current?.click()}
+            title="SRT字幕ファイルを取り込む"
+          >
+            SRT取込
+          </button>
+          <input
+            ref={analysisJsonInputRef}
+            data-testid="analysis-json-input"
+            type="file"
+            accept=".json,application/json"
+            style={{ display: 'none' }}
+            onChange={e => {
+              const f = e.target.files?.[0];
+              if (f) void handleAnalysisJson(f);
+              e.target.value = '';
+            }}
+          />
+          <input
+            ref={srtInputRef}
+            data-testid="srt-input"
+            type="file"
+            accept=".srt,text/plain"
+            style={{ display: 'none' }}
+            onChange={e => {
+              const f = e.target.files?.[0];
+              if (f) void handleSrtFile(f);
+              e.target.value = '';
+            }}
+          />
+        </div>
+        {analyses.beats.map(b => (
+          <div key={b.id} className="analysis-row">
+            <span className="analysis-row-main">
+              ♩ {mediaNameOf(b.mediaId)} — {b.tempoBpm.toFixed(1)} BPM / {b.beatTimes.length}拍
+            </span>
+            <button
+              className="analysis-row-btn"
+              onClick={() => dispatch({ type: 'DELETE_ANALYSIS', kind: 'beat', id: b.id })}
+              title="このビート解析を削除"
+            >
+              削除
+            </button>
+          </div>
+        ))}
+        {analyses.transcripts.map(t => (
+          <div key={t.id} className="analysis-row">
+            <span className="analysis-row-main">
+              字幕 {mediaNameOf(t.mediaId)} — {t.cues.length}件（{t.engine}）
+            </span>
+            <button
+              className="analysis-row-btn primary"
+              data-testid="generate-subtitles-btn"
+              onClick={() => dispatch({ type: 'GENERATE_SUBTITLES', transcriptId: t.id })}
+              title="タイムラインへ字幕クリップを生成する"
+            >
+              字幕生成
+            </button>
+            <button
+              className="analysis-row-btn"
+              onClick={() => dispatch({ type: 'DELETE_ANALYSIS', kind: 'transcript', id: t.id })}
+              title="この文字起こしを削除"
+            >
+              削除
+            </button>
+          </div>
+        ))}
+      </div>
 
       {/* Drag & Drop Visual Hint */}
       {isDraggingOver && (

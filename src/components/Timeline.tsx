@@ -3,6 +3,7 @@
 import React, { useRef, useState, useCallback, useMemo, useEffect } from 'react';
 import { useEditorStore } from '../store.ts';
 import type { Track, Clip, SelectedGap, Transition, TransitionType, Keyframe } from '../types.ts';
+import { computeSnapTargets, mappedBeatTimesForState } from '../utils/snapTargets.ts';
 
 // ── ヘルパー ────────────────────────────────────────────────
 
@@ -104,9 +105,13 @@ interface TimelineRulerProps {
   totalDuration: number;
   zoom: number;
   onSeek: (time: number) => void;
+  /** タイムライン秒へ写像済みのビート時刻 (Package 5) */
+  beatTimes?: number[];
+  /** ビート表示のラベル (例: '117.5 BPM') */
+  beatLabel?: string | null;
 }
 
-function TimelineRuler({ totalDuration, zoom, onSeek }: TimelineRulerProps) {
+function TimelineRuler({ totalDuration, zoom, onSeek, beatTimes = [], beatLabel = null }: TimelineRulerProps) {
   const rulerWidth = Math.max(1200, (totalDuration + 15) * zoom);
   const isScrubbing = useRef(false);
 
@@ -178,6 +183,19 @@ function TimelineRuler({ totalDuration, zoom, onSeek }: TimelineRulerProps) {
           )}
         </React.Fragment>
       ))}
+      {beatTimes.map((t, i) => (
+        <div
+          key={`beat-${i}`}
+          className="ruler-tick ruler-tick--beat"
+          style={{ left: `${t * zoom}px` }}
+          title={`Beat ${formatRulerTime(t)}`}
+        />
+      ))}
+      {beatLabel && (
+        <div className="ruler-beat-label" style={{ left: '6px' }}>
+          ♩ {beatLabel}
+        </div>
+      )}
     </div>
   );
 }
@@ -963,6 +981,8 @@ export function Timeline() {
     selectedKeyframeId,
     selectedGap,
     snapEnabled,
+    beatSnapEnabled,
+    analyses,
   } = state;
 
   const [snapGuideTime, setSnapGuideTime] = useState<number | null>(null);
@@ -1022,20 +1042,22 @@ export function Timeline() {
     dispatch({ type: 'SET_CURRENT_TIME', time });
   }, [dispatch]);
 
-  // 全スナップターゲット (0s, 再生ヘッド, 全クリップ端点)
-  const allSnapTargets = useMemo(() => {
-    const targets = new Set<number>();
-    targets.add(0);
-    targets.add(currentTime);
+  // ビート時刻 (解析結果をクリップ配置で写像、Package 5)
+  const mappedBeatTimes = useMemo(
+    () => mappedBeatTimesForState(tracks, analyses),
+    [tracks, analyses],
+  );
+  const beatLabel = useMemo(() => {
+    if (mappedBeatTimes.length === 0) return null;
+    const tempos = analyses.beats.map(b => b.tempoBpm).filter(t => t > 0);
+    return tempos.length > 0 ? `${tempos[0].toFixed(1)} BPM` : 'Beat';
+  }, [mappedBeatTimes, analyses]);
 
-    for (const track of tracks) {
-      for (const clip of track.clips) {
-        targets.add(clip.startTime);
-        targets.add(clip.startTime + clip.duration);
-      }
-    }
-    return Array.from(targets);
-  }, [tracks, currentTime]);
+  // 全スナップターゲット (0s, 再生ヘッド, 全クリップ端点 + ビート)
+  const allSnapTargets = useMemo(
+    () => computeSnapTargets(tracks, currentTime, beatSnapEnabled ? mappedBeatTimes : []),
+    [tracks, currentTime, beatSnapEnabled, mappedBeatTimes],
+  );
 
   // 単一選択中クリップと所属トラックの特定
   let selectedInfo: { clip: Clip; track: Track } | null = null;
@@ -1408,6 +1430,16 @@ export function Timeline() {
           <span>Snap {snapEnabled ? 'ON' : 'OFF'}</span>
         </button>
 
+        {/* ビート吸着 (Beat Snap, Package 5) */}
+        <button
+          className={`tb-btn timeline-tool-btn${beatSnapEnabled ? ' snap-active' : ''}`}
+          onClick={() => dispatch({ type: 'TOGGLE_BEAT_SNAP' })}
+          title={beatSnapEnabled ? 'ビートへの吸着は ON' : 'ビートへの吸着は OFF'}
+          aria-label="Toggle beat snap"
+        >
+          <span>♩ Beat {beatSnapEnabled ? 'ON' : 'OFF'}</span>
+        </button>
+
         <div className="timeline-toolbar-spacer" />
 
         {/* ズームスライダー */}
@@ -1473,6 +1505,8 @@ export function Timeline() {
               totalDuration={totalDuration}
               zoom={timelineZoom}
               onSeek={handleSeek}
+              beatTimes={mappedBeatTimes}
+              beatLabel={beatLabel}
             />
 
             {/* トラック行とクリップ & ギャップ & トランジション */}

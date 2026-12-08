@@ -4,6 +4,8 @@ import { useEffect, useRef, useMemo, useCallback } from 'react';
 import { useEditorStore } from '../store.ts';
 import type { AspectRatio, Clip, Transition, Keyframe, MediaItem } from '../types.ts';
 import { getInterpolatedClipValues } from '../utils/interpolation.ts';
+import { activeWordIndexAt } from '../utils/subtitles.ts';
+import { SUBTITLE_STYLE } from '../utils/subtitleStyle.ts';
 
 // ── Utilities ────────────────────────────────────────────────
 
@@ -416,20 +418,55 @@ function CinematicScene({
             transformOrigin: 'center center',
           }}
         >
-          <div
-            style={{
-              fontFamily: activeTextClip.fontFamily || 'var(--font-ui)',
-              fontSize: `${(activeTextClip.fontSize || 36) * 0.75}px`,
-              fontWeight: 700,
-              letterSpacing: '0.04em',
-              color: '#ffffff',
-              textAlign: activeTextClip.textAlign || 'center',
-              textShadow: '0 2px 16px rgba(0,0,0,0.85), 0 0 32px rgba(168,85,247,0.4)',
-              lineHeight: 1.25,
-            }}
-          >
-            {activeTextClip.text}
-          </div>
+          {activeTextClip.subtitleWords && activeTextClip.subtitleWords.length > 0 ? (
+            // 字幕 (Package 5): ピル背景 + カラオケ強調。書き出し側 compositor と同じ定数・判定を使う
+            (() => {
+              const words = activeTextClip.subtitleWords;
+              const fontPx = (activeTextClip.fontSize || SUBTITLE_STYLE.defaultFontSize) * 0.75;
+              const activeIdx = activeWordIndexAt(words, currentTime - activeTextClip.startTime);
+              const karaoke = words.map(w => w.text).join('') === (activeTextClip.text || '').replace(/\n/g, '');
+              return (
+                <div
+                  style={{
+                    fontFamily: activeTextClip.fontFamily || 'var(--font-ui)',
+                    fontSize: `${fontPx}px`,
+                    fontWeight: 700,
+                    color: SUBTITLE_STYLE.textColor,
+                    textAlign: 'center',
+                    lineHeight: 1.25,
+                    background: SUBTITLE_STYLE.pillBackground,
+                    borderRadius: `${fontPx * SUBTITLE_STYLE.pillRadiusRatio}px`,
+                    padding: `${fontPx * SUBTITLE_STYLE.pillPaddingYRatio}px ${fontPx * SUBTITLE_STYLE.pillPaddingXRatio}px`,
+                    maxWidth: '90%',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {karaoke
+                    ? words.map((w, i) => (
+                        <span key={i} style={{ color: i === activeIdx ? SUBTITLE_STYLE.activeColor : SUBTITLE_STYLE.textColor }}>
+                          {w.text}
+                        </span>
+                      ))
+                    : activeTextClip.text}
+                </div>
+              );
+            })()
+          ) : (
+            <div
+              style={{
+                fontFamily: activeTextClip.fontFamily || 'var(--font-ui)',
+                fontSize: `${(activeTextClip.fontSize || 36) * 0.75}px`,
+                fontWeight: 700,
+                letterSpacing: '0.04em',
+                color: '#ffffff',
+                textAlign: activeTextClip.textAlign || 'center',
+                textShadow: '0 2px 16px rgba(0,0,0,0.85), 0 0 32px rgba(168,85,247,0.4)',
+                lineHeight: 1.25,
+              }}
+            >
+              {activeTextClip.text}
+            </div>
+          )}
         </div>
       )}
 
@@ -658,6 +695,12 @@ export function PreviewPanel() {
       const selected = textTrack.clips.find(c => c.id === selectedClipId);
       if (selected) return selected;
     }
+
+    // 字幕クリップは通常タイトルより優先する (書き出し側 frameState と同じ規則)
+    const subtitleClip = textTrack.clips.find(c =>
+      c.subtitleCueId && currentTime >= c.startTime && currentTime <= (c.startTime + c.duration)
+    );
+    if (subtitleClip) return subtitleClip;
 
     // 再生ヘッド直下のテキストクリップ
     return textTrack.clips.find(c =>

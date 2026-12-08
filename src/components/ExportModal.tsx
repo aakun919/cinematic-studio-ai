@@ -22,6 +22,7 @@ import {
 } from '../utils/exportPlan.ts';
 import { exportTimeline, probeCodecSupport, type ExportResult } from '../utils/videoExporter.ts';
 import { saveBlobAs } from '../utils/saveBlob.ts';
+import { clipsToSrt } from '../utils/subtitles.ts';
 
 type Phase = 'idle' | 'exporting' | 'done' | 'error';
 
@@ -125,6 +126,20 @@ function ExportModalDialog({ onClose }: { onClose: () => void }) {
     const saved = await saveBlobAs(result.blob, name);
     if (saved === 'saved') setNotice('ファイルを保存しました。');
     if (saved === 'downloaded') setNotice('ダウンロードを開始しました。');
+  };
+
+  // SRT 書き出し (Package 5): テキストトラックの字幕クリップを SRT 化する
+  const textClips = tracks.filter(t => t.type === 'text').flatMap(t => t.clips);
+  const handleSaveSrt = async () => {
+    const srt = clipsToSrt(textClips);
+    if (!srt) {
+      setNotice('書き出せる字幕クリップがありません。');
+      return;
+    }
+    const name = `${projectName.replace(/[\\/:*?"<>|]/g, '_') || 'export'}.srt`;
+    const saved = await saveBlobAs(new Blob([srt], { type: 'text/plain;charset=utf-8' }), name);
+    if (saved === 'saved') setNotice('SRTファイルを保存しました。');
+    if (saved === 'downloaded') setNotice('SRTのダウンロードを開始しました。');
   };
 
   const isExporting = phase === 'exporting';
@@ -294,6 +309,12 @@ function ExportModalDialog({ onClose }: { onClose: () => void }) {
         ) : (
           <button className="modal-btn-cancel" onClick={onClose}>
             {isDone ? 'Close' : 'Cancel'}
+          </button>
+        )}
+
+        {phase === 'idle' && (
+          <button className="modal-btn-cancel" data-testid="srt-export-btn" onClick={handleSaveSrt} disabled={textClips.length === 0}>
+            SRT書き出し
           </button>
         )}
 

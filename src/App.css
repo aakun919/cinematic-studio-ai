@@ -1332,6 +1332,17 @@
 
 .ruler-tick--major { height: 9px; }
 .ruler-tick--minor { height: 4px; background: rgba(255,255,255,0.08); }
+/* ビートティック (Package 5): 金色で目盛りより高く */
+.ruler-tick--beat { height: 14px; width: 2px; background: rgba(232, 196, 118, 0.75); }
+.ruler-beat-label {
+  position: absolute;
+  top: 2px;
+  font-size: 9px;
+  font-family: var(--font-mono);
+  color: rgba(232, 196, 118, 0.9);
+  white-space: nowrap;
+  pointer-events: none;
+}
 
 .ruler-label {
   position: absolute;
@@ -2435,6 +2446,64 @@
 }
 
 /* ── インポートステータストースト ── */
+/* ── 音声解析パネル (Package 5) ── */
+.analysis-panel {
+  margin: 6px 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+}
+.analysis-panel-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.analysis-panel-target {
+  color: var(--text-muted);
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.analysis-panel-actions {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.analysis-btn { font-size: 11px; }
+.analysis-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+.analysis-row-main {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary, #cbd5e1);
+}
+.analysis-row-btn {
+  background: transparent;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary, #cbd5e1);
+  font-size: 11px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+.analysis-row-btn:hover { background: rgba(255, 255, 255, 0.06); }
+.analysis-row-btn.primary {
+  border-color: rgba(232, 196, 118, 0.6);
+  color: #e8c476;
+}
+
 .media-import-status {
   margin: 6px 10px;
   padding: 6px 10px;

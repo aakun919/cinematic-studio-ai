@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types --test src/utils/interpolation.test.ts src/utils/mediaManager.test.ts src/utils/mediaAudit.test.ts src/utils/projectFile.test.ts src/utils/audioEngine.test.ts src/utils/frameState.test.ts src/utils/exportPlan.test.ts src/utils/audioMixdown.test.ts"
+    "test": "node --experimental-strip-types --test src/utils/interpolation.test.ts src/utils/mediaManager.test.ts src/utils/mediaAudit.test.ts src/utils/projectFile.test.ts src/utils/audioEngine.test.ts src/utils/frameState.test.ts src/utils/exportPlan.test.ts src/utils/audioMixdown.test.ts src/utils/analysisImport.test.ts src/utils/subtitles.test.ts src/utils/snapTargets.test.ts src/utils/compositor.test.ts"
   },
   "dependencies": {
     "mediabunny": "^1.66.4",

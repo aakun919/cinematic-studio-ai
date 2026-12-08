@@ -15,6 +15,7 @@
 
 import type { FrameState, LayerState, TextLayerState } from './frameState.ts';
 import { colorFilterCss } from './frameState.ts';
+import { SUBTITLE_STYLE } from './subtitleStyle.ts';
 
 export interface LayerImage {
   source: CanvasImageSource;
@@ -61,12 +62,84 @@ function drawLayer(
   ctx.restore();
 }
 
+/**
+ * 字幕レイヤー (Package 5): 下部中央ピル背景 + 発話中トークンの金色強調。
+ * プレビュー (PreviewPanel) と同じ SUBTITLE_STYLE 定数を使う。
+ * トークン列が表示文と食い違う場合 (手編集後など) は強調なしで描く。
+ */
+function drawSubtitleLayer(
+  ctx: Ctx2D,
+  layer: TextLayerState,
+  width: number,
+  height: number,
+): void {
+  const clip = layer.clip;
+  if (!clip.text || layer.opacity <= 0) return;
+  const unit = height / 720;
+  let fontPx = (clip.fontSize || SUBTITLE_STYLE.defaultFontSize) * 0.75 * unit;
+
+  ctx.save();
+  ctx.globalAlpha = layer.opacity;
+  const cx = width / 2 + (layer.values.positionX / 100) * width;
+  const cy = height / 2 + (layer.values.positionY / 100) * height;
+  ctx.translate(cx, cy);
+  ctx.scale(layer.values.scale, layer.values.scale);
+  ctx.rotate((layer.values.rotation * Math.PI) / 180);
+
+  const words = clip.subtitleWords ?? [];
+  const joined = words.map(w => w.text).join('');
+  const karaoke = words.length > 0 && joined === clip.text.replace(/\n/g, '');
+  const displayText = clip.text.replace(/\n/g, '');
+
+  const setFont = () => {
+    ctx.font = `700 ${fontPx}px ${clip.fontFamily || 'sans-serif'}`;
+  };
+  setFont();
+  // 幅 90% を超えたら収まるまで縮小する
+  const maxTextWidth = width * SUBTITLE_STYLE.maxWidthRatio - fontPx * SUBTITLE_STYLE.pillPaddingXRatio * 2;
+  const measured = ctx.measureText(displayText).width;
+  if (measured > maxTextWidth && measured > 0) {
+    fontPx = Math.max(fontPx * 0.4, fontPx * (maxTextWidth / measured));
+    setFont();
+  }
+  const textWidth = ctx.measureText(displayText).width;
+  const padX = fontPx * SUBTITLE_STYLE.pillPaddingXRatio;
+  const padY = fontPx * SUBTITLE_STYLE.pillPaddingYRatio;
+  const pillW = textWidth + padX * 2;
+  const pillH = fontPx + padY * 2;
+  const radius = fontPx * SUBTITLE_STYLE.pillRadiusRatio;
+
+  ctx.fillStyle = SUBTITLE_STYLE.pillBackground;
+  ctx.beginPath();
+  ctx.roundRect(-pillW / 2, -pillH / 2, pillW, pillH, radius);
+  ctx.fill();
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  let x = -textWidth / 2;
+  if (karaoke) {
+    words.forEach((w, i) => {
+      ctx.fillStyle = i === layer.activeWordIndex ? SUBTITLE_STYLE.activeColor : SUBTITLE_STYLE.textColor;
+      ctx.fillText(w.text, x, 0);
+      x += ctx.measureText(w.text).width;
+    });
+  } else {
+    ctx.fillStyle = SUBTITLE_STYLE.textColor;
+    ctx.fillText(displayText, x, 0);
+  }
+  ctx.restore();
+}
+
 function drawTextLayer(
   ctx: Ctx2D,
   layer: TextLayerState,
   width: number,
   height: number,
 ): void {
+  if (layer.clip.subtitleWords && layer.clip.subtitleWords.length > 0) {
+    drawSubtitleLayer(ctx, layer, width, height);
+    return;
+  }
   const clip = layer.clip;
   if (!clip.text || layer.opacity <= 0) return;
   // プレビューの fontSize はステージ高 720 前提の見た目に合わせ、

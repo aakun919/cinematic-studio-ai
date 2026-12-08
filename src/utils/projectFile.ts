@@ -13,10 +13,11 @@
 
 import type {
   EditorState, MediaItem, Track, Transition, Keyframe, ExportSettings,
+  BeatAnalysis, TranscriptAnalysis, ProjectAnalyses,
 } from '../types.ts';
 
 export const PROJECT_FILE_KIND = 'cinematic-studio-project';
-export const PROJECT_FILE_VERSION = 1;
+export const PROJECT_FILE_VERSION = 2;
 
 export interface ProjectFile {
   kind: typeof PROJECT_FILE_KIND;
@@ -28,6 +29,8 @@ export interface ProjectFile {
   transitions: Transition[];
   keyframes: Keyframe[];
   exportSettings: ExportSettings;
+  /** 音声解析結果 (Package 5)。v1 ファイルからの移行時は空 */
+  analyses: ProjectAnalyses;
 }
 
 /** RESTORE_PROJECT アクションへ渡す、検証済みの状態スライス */
@@ -38,8 +41,11 @@ export interface ProjectStateSlice {
   transitions: Transition[];
   keyframes: Keyframe[];
   exportSettings: ExportSettings;
+  analyses: ProjectAnalyses;
   totalDuration: number;
 }
+
+export const EMPTY_ANALYSES: ProjectAnalyses = { beats: [], transcripts: [] };
 
 function computeTotalDuration(tracks: Track[]): number {
   let max = 0;
@@ -77,6 +83,7 @@ export function serializeProject(state: EditorState, now: number = Date.now()): 
     transitions: structuredClone(state.transitions),
     keyframes: structuredClone(state.keyframes),
     exportSettings: { ...state.exportSettings },
+    analyses: structuredClone(state.analyses),
   };
 }
 
@@ -91,15 +98,58 @@ function isValidMediaItem(v: unknown): v is MediaItem {
     && (v.type === 'video' || v.type === 'photo' || v.type === 'audio');
 }
 
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function isValidBeatAnalysis(v: unknown): v is BeatAnalysis {
+  return isRecord(v)
+    && typeof v.id === 'string'
+    && typeof v.mediaId === 'string'
+    && typeof v.engine === 'string'
+    && isFiniteNumber(v.tempoBpm)
+    && Array.isArray(v.beatTimes)
+    && v.beatTimes.every(isFiniteNumber)
+    && (v.onsetTimes === undefined || (Array.isArray(v.onsetTimes) && v.onsetTimes.every(isFiniteNumber)))
+    && isFiniteNumber(v.createdAt);
+}
+
+function isValidTranscriptAnalysis(v: unknown): v is TranscriptAnalysis {
+  if (!isRecord(v)) return false;
+  if (typeof v.id !== 'string' || typeof v.mediaId !== 'string') return false;
+  if (typeof v.engine !== 'string' || typeof v.language !== 'string') return false;
+  if (!isFiniteNumber(v.createdAt) || !Array.isArray(v.cues)) return false;
+  return v.cues.every(cue => isRecord(cue)
+    && typeof cue.id === 'string'
+    && isFiniteNumber(cue.start)
+    && isFiniteNumber(cue.end)
+    && typeof cue.text === 'string'
+    && Array.isArray(cue.words)
+    && cue.words.every(w => isRecord(w)
+      && typeof w.text === 'string'
+      && isFiniteNumber(w.start)
+      && isFiniteNumber(w.end)));
+}
+
+/** analyses を検証する。不正な要素だけを落とす (mediaItems と同じ方針) */
+function parseAnalyses(raw: unknown): ProjectAnalyses {
+  if (!isRecord(raw)) return structuredClone(EMPTY_ANALYSES);
+  return {
+    beats: Array.isArray(raw.beats) ? (raw.beats as unknown[]).filter(isValidBeatAnalysis) : [],
+    transcripts: Array.isArray(raw.transcripts) ? (raw.transcripts as unknown[]).filter(isValidTranscriptAnalysis) : [],
+  };
+}
+
 /**
  * 未知のデータを ProjectFile として検証する。
  * 形式・版・必須配列が揃わない場合は null (読み込まない)。
- * mediaItems は個別に検証し、不正な要素だけを落とす。
+ * mediaItems と analyses の要素は個別に検証し、不正な要素だけを落とす。
+ * v1 ファイルは analyses 空として v2 へ移行する (Package 5)。
  */
 export function parseProjectFile(raw: unknown): ProjectFile | null {
   if (!isRecord(raw)) return null;
   if (raw.kind !== PROJECT_FILE_KIND) return null;
-  if (raw.version !== PROJECT_FILE_VERSION) return null;
+  if (raw.version !== 1 && raw.version !== PROJECT_FILE_VERSION) return null;
   if (typeof raw.projectName !== 'string') return null;
   if (!Array.isArray(raw.mediaItems)) return null;
   if (!Array.isArray(raw.tracks)) return null;
@@ -117,6 +167,7 @@ export function parseProjectFile(raw: unknown): ProjectFile | null {
     transitions: raw.transitions as Transition[],
     keyframes: raw.keyframes as Keyframe[],
     exportSettings: raw.exportSettings as unknown as ExportSettings,
+    analyses: raw.version === 1 ? structuredClone(EMPTY_ANALYSES) : parseAnalyses(raw.analyses),
   };
 }
 
@@ -129,6 +180,7 @@ export function projectToStateSlice(file: ProjectFile): ProjectStateSlice {
     transitions: structuredClone(file.transitions),
     keyframes: structuredClone(file.keyframes),
     exportSettings: { ...file.exportSettings },
+    analyses: structuredClone(file.analyses),
     totalDuration: computeTotalDuration(file.tracks),
   };
 }

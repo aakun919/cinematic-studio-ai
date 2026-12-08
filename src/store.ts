@@ -6,9 +6,11 @@ import type {
   EditorState, MediaType, SortBy, AspectRatio, PreviewQuality,
   Clip, AISuggestion, HistoryEntry, Track, SaveStatus, ExportSettings, MediaItem, SelectedGap,
   Transition, TransitionType, Keyframe, AnimatableProperty, EasingType,
+  BeatAnalysis, TranscriptAnalysis,
 } from './types.ts';
 import { mockMediaItems, mockTracks, mockTransitions, mockKeyframes } from './mockData.ts';
 import type { ProjectStateSlice } from './utils/projectFile.ts';
+import { generateSubtitleClips } from './utils/subtitles.ts';
 
 // ─── ヘルパー ────────────────────────────────────────────────
 
@@ -121,6 +123,11 @@ export type EditorAction =
   | { type: 'SET_KEYFRAME_EASING'; keyframeId: string; easing: EasingType }
   | { type: 'SELECT_KEYFRAME'; keyframeId: string | null }
   | { type: 'TOGGLE_SNAP' }
+  | { type: 'TOGGLE_BEAT_SNAP' }
+  | { type: 'IMPORT_BEAT_ANALYSIS'; analysis: BeatAnalysis }
+  | { type: 'IMPORT_TRANSCRIPT_ANALYSIS'; analysis: TranscriptAnalysis }
+  | { type: 'GENERATE_SUBTITLES'; transcriptId: string }
+  | { type: 'DELETE_ANALYSIS'; kind: 'beat' | 'transcript'; id: string }
   | { type: 'TOGGLE_TRACK_MUTE'; trackId: string }
   | { type: 'TOGGLE_TRACK_LOCK'; trackId: string }
   | { type: 'SET_TIMELINE_ZOOM'; zoom: number }
@@ -167,6 +174,8 @@ export const initialState: EditorState = {
   timelineZoom: 80,
   timelineScrollLeft: 0,
   snapEnabled: true,
+  beatSnapEnabled: true,
+  analyses: { beats: [], transcripts: [] },
   past: [],
   future: [],
   aiStatus: 'idle',
@@ -317,6 +326,80 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
 
     case 'TOGGLE_SNAP':
       return { ...state, snapEnabled: !state.snapEnabled };
+
+    case 'TOGGLE_BEAT_SNAP':
+      return { ...state, beatSnapEnabled: !state.beatSnapEnabled };
+
+    case 'IMPORT_BEAT_ANALYSIS': {
+      // 同じ素材の解析は置き換える (Package 5)
+      const beats = [
+        ...state.analyses.beats.filter(b => b.mediaId !== action.analysis.mediaId),
+        action.analysis,
+      ];
+      return { ...state, analyses: { ...state.analyses, beats }, saveStatus: 'unsaved' };
+    }
+
+    case 'IMPORT_TRANSCRIPT_ANALYSIS': {
+      const transcripts = [
+        ...state.analyses.transcripts.filter(t => t.mediaId !== action.analysis.mediaId),
+        action.analysis,
+      ];
+      return { ...state, analyses: { ...state.analyses, transcripts }, saveStatus: 'unsaved' };
+    }
+
+    case 'DELETE_ANALYSIS': {
+      const analyses = action.kind === 'beat'
+        ? { ...state.analyses, beats: state.analyses.beats.filter(b => b.id !== action.id) }
+        : { ...state.analyses, transcripts: state.analyses.transcripts.filter(t => t.id !== action.id) };
+      return { ...state, analyses, saveStatus: 'unsaved' };
+    }
+
+    case 'GENERATE_SUBTITLES': {
+      const analysis = state.analyses.transcripts.find(t => t.id === action.transcriptId);
+      if (!analysis) return state;
+      // 配置基準: 解析対象素材を使っている最初のクリップ
+      let placement: Clip | undefined;
+      for (const track of state.tracks) {
+        placement = track.clips.find(c => c.mediaId === analysis.mediaId);
+        if (placement) break;
+      }
+      if (!placement) return state;
+
+      const s = pushHistory(state);
+      let textTrack = s.tracks.find(t => t.type === 'text');
+      let tracks = s.tracks;
+      if (!textTrack) {
+        textTrack = {
+          id: `track-text-${Date.now()}`,
+          type: 'text',
+          label: 'Subtitles',
+          muted: false,
+          locked: false,
+          clips: [],
+        };
+        tracks = [...tracks, textTrack];
+      }
+      const targetTrackId = textTrack.id;
+      const generated = generateSubtitleClips(
+        analysis,
+        { startTime: placement.startTime, mediaStart: placement.mediaStart, duration: placement.duration },
+        targetTrackId,
+        cue => `sub-${cue.id}`,
+      );
+      // 同じ文字起こしから生成済みのクリップを取り除いてから足す (再生成)
+      const cueIds = new Set(analysis.cues.map(c => c.id));
+      tracks = tracks.map(t => {
+        if (t.id !== targetTrackId) return t;
+        const kept = t.clips.filter(c => !(c.subtitleCueId && cueIds.has(c.subtitleCueId)));
+        return { ...t, clips: [...kept, ...generated].sort((a, b) => a.startTime - b.startTime) };
+      });
+      return {
+        ...s,
+        tracks,
+        totalDuration: computeTotalDuration(tracks),
+        saveStatus: 'unsaved',
+      };
+    }
 
     case 'SELECT_CLIP':
       return {
@@ -1285,6 +1368,8 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
         transitions: slice.transitions,
         keyframes: slice.keyframes,
         exportSettings: slice.exportSettings,
+        analyses: slice.analyses,
+        beatSnapEnabled: true,
         totalDuration: slice.totalDuration,
         currentTime: 0,
         isPlaying: false,

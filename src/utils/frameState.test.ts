@@ -189,3 +189,50 @@ describe('Package 4 — timelineDuration', () => {
     assert.equal(timelineDuration([videoTrack([])]), 0);
   });
 });
+
+describe('Package 5 — 字幕の activeWordIndex', () => {
+  const subtitle = clip({
+    id: 'sub1', trackId: 't-text', mediaId: '',
+    startTime: 2.5, duration: 2, text: 'あいう',
+    subtitleWords: [
+      { text: 'あ', start: 0, end: 0.5 },
+      { text: 'い', start: 0.5, end: 1.0 },
+      { text: 'う', start: 1.0, end: 2.0 },
+    ],
+    subtitleCueId: 'cue-1',
+  });
+  const tracks = [textTrack([subtitle])];
+
+  it('cue 開始時刻ちょうどで先頭トークンが有効 (start inclusive)', () => {
+    assert.equal(computeFrameState(tracks, [], [], 2.5).text?.activeWordIndex, 0);
+  });
+
+  it('トークン境界で切り替わる', () => {
+    assert.equal(computeFrameState(tracks, [], [], 2.9999).text?.activeWordIndex, 0);
+    assert.equal(computeFrameState(tracks, [], [], 3.0).text?.activeWordIndex, 1);
+    assert.equal(computeFrameState(tracks, [], [], 4.4999).text?.activeWordIndex, 2);
+  });
+
+  it('通常テキスト (subtitleWords なし) は -1', () => {
+    const plain = [textTrack([clip({ id: 't1', trackId: 't-text', mediaId: '', text: 'Title' })])];
+    assert.equal(computeFrameState(plain, [], [], 1).text?.activeWordIndex, -1);
+  });
+});
+
+describe('Package 5 — 字幕クリップの優先表示', () => {
+  it('タイトルと重なっても字幕クリップが選ばれる', () => {
+    const title = clip({
+      id: 'title1', trackId: 't-text', mediaId: '',
+      startTime: 2, duration: 6, text: 'A Journey Begins',
+    });
+    const subtitle = clip({
+      id: 'sub1', trackId: 't-text', mediaId: '',
+      startTime: 3.216, duration: 1.263, text: 'それが音ハメです。',
+      subtitleWords: [{ text: 'そ', start: 0, end: 0.3 }],
+      subtitleCueId: 'cue-2',
+    });
+    const tracks = [textTrack([title, subtitle])];
+    assert.equal(computeFrameState(tracks, [], [], 3.5).text?.clip.id, 'sub1');
+    assert.equal(computeFrameState(tracks, [], [], 2.5).text?.clip.id, 'title1');
+  });
+});

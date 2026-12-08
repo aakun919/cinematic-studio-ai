@@ -62,6 +62,57 @@ export interface Clip {
   fontSize?: number;
   fontFamily?: string;
   textAlign?: 'left' | 'center' | 'right';
+  // Subtitles (Package 5: 字幕生成で作られたクリップ)
+  /** クリップ内相対秒のトークン列。ある場合カラオケ字幕として描画する */
+  subtitleWords?: SubtitleToken[];
+  /** 生成元 cue の id。再生成時に古い生成クリップを取り除くための印 */
+  subtitleCueId?: string;
+}
+
+// ── 音声解析 (Package 5: 音ハメ・字幕) ──────────────────────
+// 解析結果は素材内秒 (media time) で保持し、クリップ配置
+// (startTime / mediaStart) でタイムライン秒へ写像する。
+
+export interface BeatAnalysis {
+  id: string;
+  mediaId: string;
+  /** 検出エンジン名 (例: 'librosa.beat_track') */
+  engine: string;
+  tempoBpm: number;
+  /** 素材内秒。厳密に増加する */
+  beatTimes: number[];
+  onsetTimes?: number[];
+  createdAt: number;
+}
+
+/** 字幕トークン (単語または文字。日本語アラインメントは文字単位) */
+export interface SubtitleToken {
+  text: string;
+  start: number; // 秒 (素材内秒、またはクリップ内相対秒)
+  end: number;
+}
+
+export interface SubtitleCue {
+  id: string;
+  start: number; // 素材内秒
+  end: number;
+  text: string;
+  /** 空配列の場合はカラオケ強調なし (SRT 取込など) */
+  words: SubtitleToken[];
+}
+
+export interface TranscriptAnalysis {
+  id: string;
+  mediaId: string;
+  engine: string;
+  language: string;
+  cues: SubtitleCue[];
+  createdAt: number;
+}
+
+export interface ProjectAnalyses {
+  beats: BeatAnalysis[];
+  transcripts: TranscriptAnalysis[];
 }
 
 export interface Track {
@@ -155,6 +206,8 @@ export interface EditorState {
   timelineZoom: number; // px / 秒
   timelineScrollLeft: number;
   snapEnabled: boolean; // スナップ吸着の有効/無効
+  beatSnapEnabled: boolean; // ビート時刻への吸着の有効/無効 (Package 5)
+  analyses: ProjectAnalyses; // 音声解析結果 (Package 5)
   // Undo / Redo
   past: HistoryEntry[];
   future: HistoryEntry[];
