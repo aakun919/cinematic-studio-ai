@@ -4,6 +4,7 @@ import { useEffect, useCallback, useRef } from 'react';
 import { useEditorStore } from '../store.ts';
 import { projectStorage } from '../utils/projectStorage.ts';
 import { serializeProject } from '../utils/projectFile.ts';
+import { generateMusicSyncSuggestions } from '../utils/musicSync.ts';
 
 // ── SVG アイコン (インライン) ────────────────────────────────
 
@@ -105,6 +106,9 @@ export function TopBar() {
   const handleAIEdit = () => {
     dispatch({ type: 'START_AI_EDIT' });
     setTimeout(() => {
+      // music_sync は実ビート解析から生成する (Package 6)。解析がなければ出ない
+      const snapshot = stateRef.current;
+      const musicSync = generateMusicSyncSuggestions(snapshot.tracks, snapshot.analyses);
       dispatch({
         type: 'SET_AI_SUGGESTIONS',
         suggestions: [
@@ -122,13 +126,7 @@ export function TopBar() {
             clipId: 'clip-v2',
             accepted: null,
           },
-          {
-            id: 'ai-3',
-            type: 'music_sync',
-            description: 'Add 1s fade-in/out to "Cinematic Score Intro" to match the first scene transition.',
-            clipId: 'clip-a1',
-            accepted: null,
-          },
+          ...musicSync,
         ],
       });
     }, 1800);

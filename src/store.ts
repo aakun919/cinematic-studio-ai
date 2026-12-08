@@ -11,6 +11,7 @@ import type {
 import { mockMediaItems, mockTracks, mockTransitions, mockKeyframes } from './mockData.ts';
 import type { ProjectStateSlice } from './utils/projectFile.ts';
 import { generateSubtitleClips } from './utils/subtitles.ts';
+import { splitClipAtTimes } from './utils/musicSync.ts';
 
 // ─── ヘルパー ────────────────────────────────────────────────
 
@@ -1297,7 +1298,32 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
       );
       const suggestion = suggestions.find(sg => sg.id === action.id);
       let tracks = s.tracks;
-      if (suggestion?.clipId) {
+      let transitions = s.transitions;
+      if (suggestion?.payload?.kind === 'split_at_beats') {
+        // Package 6: ビート位置での分割を実体化する (pushHistory 済みなので Undo 可能)
+        const payload = suggestion.payload;
+        const targetTrack = tracks.find(t => t.clips.some(c => c.id === payload.clipId));
+        const targetClip = targetTrack?.clips.find(c => c.id === payload.clipId);
+        if (targetTrack && targetClip && !targetTrack.locked) {
+          const pieces = splitClipAtTimes(
+            targetClip,
+            payload.times,
+            (_clip, i) => `clip-${Date.now()}-${Math.floor(Math.random() * 100000)}-${i}`,
+          );
+          if (pieces.length > 1) {
+            tracks = tracks.map(t => {
+              if (t.id !== targetTrack.id) return t;
+              const newClips: Clip[] = [];
+              for (const c of t.clips) {
+                if (c.id === targetClip.id) newClips.push(...pieces);
+                else newClips.push(c);
+              }
+              return { ...t, clips: newClips };
+            });
+            transitions = reconcileTransitions(transitions, tracks);
+          }
+        }
+      } else if (suggestion?.clipId) {
         tracks = tracks.map(track => ({
           ...track,
           clips: track.clips.map(clip => {
@@ -1308,9 +1334,7 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
             if (suggestion.type === 'trim') {
               return { ...clip, duration: Math.max(clip.duration - 2, 0.3) };
             }
-            if (suggestion.type === 'music_sync') {
-              return { ...clip, fadeIn: 1.0, fadeOut: 1.0 };
-            }
+            // payload なしの music_sync は旧モック提案のため何もしない
             return clip;
           }),
         }));
@@ -1319,6 +1343,8 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
       return {
         ...s,
         tracks,
+        transitions,
+        totalDuration: computeTotalDuration(tracks),
         aiSuggestions: suggestions,
         aiStatus: allDone ? 'done' : 'suggesting',
         saveStatus: 'unsaved',

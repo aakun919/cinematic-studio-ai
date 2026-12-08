@@ -150,12 +150,23 @@ export interface Keyframe {
   easing: EasingType;
 }
 
+/** AI 提案の構造化ペイロード (Package 6: 音ハメ分割) */
+export type AISuggestionPayload = {
+  kind: 'split_at_beats';
+  clipId: string;
+  /** 分割するタイムライン秒 (昇順) */
+  times: number[];
+  tempoBpm: number;
+  beatCount: number;
+};
+
 export interface AISuggestion {
   id: string;
   type: 'trim' | 'transition' | 'music_sync' | 'color_grade';
   description: string;
   clipId?: string;
   accepted: boolean | null; // null = 未決定
+  payload?: AISuggestionPayload;
 }
 
 export interface HistoryEntry {

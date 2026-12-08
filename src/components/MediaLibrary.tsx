@@ -5,7 +5,10 @@ import { useEditorStore } from '../store.ts';
 import type { MediaItem, MediaType, SortBy } from '../types.ts';
 import { processMediaFile, revokeMediaUrl } from '../utils/mediaManager.ts';
 import { mediaStorage } from '../utils/mediaStorage.ts';
-import { parseBeatsJson, parseSrt, parseTranscriptJson } from '../utils/analysisImport.ts';
+import { beatAnalysisFromDetection, parseBeatsJson, parseSrt, parseTranscriptJson } from '../utils/analysisImport.ts';
+import { audioEngine } from '../utils/audioEngine.ts';
+import { detectBeats } from '../utils/beatDetect.ts';
+import { generateMusicSyncSuggestions } from '../utils/musicSync.ts';
 
 // ── ユーティリティ ────────────────────────────────────────────
 
@@ -314,9 +317,10 @@ const SORT_OPTIONS: { value: SortBy; label: string }[] = [
 
 export function MediaLibrary() {
   const { state, dispatch } = useEditorStore();
-  const { mediaItems, activeMediaTab, mediaSearch, mediaSortBy, analyses } = state;
+  const { mediaItems, activeMediaTab, mediaSearch, mediaSortBy, analyses, tracks } = state;
 
   const [selectedMediaId, setSelectedMediaId] = useState<string | null>(null);
+  const [detectingMediaId, setDetectingMediaId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [importStatus, setImportStatus] = useState<{ message: string; type: 'info' | 'error' | 'success' } | null>(null);
@@ -379,6 +383,58 @@ export function MediaLibrary() {
   };
 
   const mediaNameOf = (mediaId: string) => mediaItems.find(m => m.id === mediaId)?.name ?? mediaId;
+
+  // ── ブラウザ内ビート検出 (Package 6) ────────────────────────
+  const handleDetectBeats = async (item: MediaItem) => {
+    if (detectingMediaId) return;
+    setDetectingMediaId(item.id);
+    try {
+      const buffer = audioEngine.getBuffer(item.id) ?? await audioEngine.load(item);
+      if (!buffer) {
+        showAnalysisStatus(`「${item.name}」の音声を読み込めませんでした`, 'error');
+        return;
+      }
+      // 検出中表示を描画してから同期計算へ入る
+      await new Promise(r => setTimeout(r, 30));
+      const mono = new Float32Array(buffer.length);
+      for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+        const data = buffer.getChannelData(ch);
+        for (let i = 0; i < buffer.length; i++) mono[i] += data[i] / buffer.numberOfChannels;
+      }
+      const result = detectBeats(mono, buffer.sampleRate);
+      if (!result) {
+        showAnalysisStatus(`「${item.name}」からビートを検出できませんでした（無音・短すぎる・拍が不明瞭）`, 'error');
+        return;
+      }
+      dispatch({
+        type: 'IMPORT_BEAT_ANALYSIS',
+        analysis: beatAnalysisFromDetection(result, item.id),
+      });
+      showAnalysisStatus(
+        `ビート検出が完了しました（${result.beatTimes.length}拍 / ${result.tempoBpm.toFixed(1)} BPM）`,
+        'success',
+      );
+    } catch (err) {
+      showAnalysisStatus(`ビート検出に失敗しました: ${err instanceof Error ? err.message : '不明なエラー'}`, 'error');
+    } finally {
+      setDetectingMediaId(null);
+    }
+  };
+
+  // ── 音ハメ自動カット提案 (Package 6) ────────────────────────
+  const handleMusicSyncSuggest = () => {
+    const suggestions = generateMusicSyncSuggestions(tracks, analyses);
+    if (suggestions.length === 0) {
+      showAnalysisStatus(
+        '分割提案を作れる組み合わせがありません（ビート解析済みの音声クリップと重なる映像クリップが必要です）',
+        'error',
+      );
+      return;
+    }
+    dispatch({ type: 'START_AI_EDIT' });
+    dispatch({ type: 'SET_AI_SUGGESTIONS', suggestions });
+    showAnalysisStatus(`音ハメ分割の提案を ${suggestions.length}件 作りました。AIパネルで確認してください`, 'success');
+  };
 
   // 初回マウント時に IndexedDB 内の実メディアBlobから ObjectURL を再生成して復元
   useEffect(() => {
@@ -623,6 +679,14 @@ export function MediaLibrary() {
           >
             SRT取込
           </button>
+          <button
+            className="tb-btn analysis-btn"
+            data-testid="music-sync-suggest-btn"
+            onClick={handleMusicSyncSuggest}
+            title="ビート解析から映像クリップの分割提案を作る"
+          >
+            自動カット提案
+          </button>
           <input
             ref={analysisJsonInputRef}
             data-testid="analysis-json-input"
@@ -648,6 +712,20 @@ export function MediaLibrary() {
             }}
           />
         </div>
+        {mediaItems.filter(m => m.type === 'audio').map(item => (
+          <div key={`detect-${item.id}`} className="analysis-row">
+            <span className="analysis-row-main">♩ {item.name}</span>
+            <button
+              className="analysis-row-btn primary"
+              data-testid={`detect-beats-${item.id}`}
+              disabled={detectingMediaId !== null}
+              onClick={() => void handleDetectBeats(item)}
+              title="この音声素材のビートをブラウザ内で検出する"
+            >
+              {detectingMediaId === item.id ? '検出中…' : 'ビート検出'}
+            </button>
+          </div>
+        ))}
         {analyses.beats.map(b => (
           <div key={b.id} className="analysis-row">
             <span className="analysis-row-main">

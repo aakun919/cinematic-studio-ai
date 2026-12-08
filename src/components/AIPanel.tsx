@@ -75,6 +75,14 @@ export function AIPanel() {
                 <div className="ai-suggestion-desc">
                   {sg.description}
                 </div>
+                {sg.payload?.kind === 'split_at_beats' && (
+                  <div
+                    data-testid="music-sync-summary"
+                    style={{ fontSize: '11px', color: 'var(--accent-gold, #e8c476)', margin: '2px 0 6px' }}
+                  >
+                    ♩ {sg.payload.times.length}箇所で分割 / {sg.payload.tempoBpm.toFixed(1)} BPM（検出ビート {sg.payload.beatCount}拍）
+                  </div>
+                )}
                 {sg.accepted === null ? (
                   <div className="ai-suggestion-actions">
                     <button

@@ -62,6 +62,26 @@ export function parseBeatsJson(raw: unknown, mediaId: string, now: number = Date
   };
 }
 
+/**
+ * ブラウザ内ビート検出 (beatDetect.detectBeats) の結果を BeatAnalysis へ包む。
+ * id の時刻成分はここで付ける (コンポーネント側で Date.now を呼ばないため)。
+ */
+export function beatAnalysisFromDetection(
+  result: { tempoBpm: number; beatTimes: number[]; onsetTimes: number[] },
+  mediaId: string,
+  now: number = Date.now(),
+): BeatAnalysis {
+  return {
+    id: `beat-${mediaId}-${now}`,
+    mediaId,
+    engine: 'js-dp-1',
+    tempoBpm: result.tempoBpm,
+    beatTimes: result.beatTimes,
+    ...(result.onsetTimes.length > 0 ? { onsetTimes: result.onsetTimes } : {}),
+    createdAt: now,
+  };
+}
+
 // ── 文字起こし (WhisperX 試作 transcript.json 形式) ───────────
 
 /** トークン列を cue 範囲へクランプし、長さ0のトークンを直前へ統合する */
