@@ -118,6 +118,39 @@ describe('Package 5 — SRT 書き出し', () => {
     assert.ok(srt.includes('2\n00:00:14,000 --> 00:00:15,000\nえお'));
   });
 
+  it('clipsToSrt は字幕クリップがあればタイトル等の通常テキストを含めない', () => {
+    const subtitleClips = generateSubtitleClips(
+      sampleAnalysis(),
+      { startTime: 10, mediaStart: 0, duration: 20 },
+      'track-text-1',
+      cue => `sub-${cue.id}`,
+    );
+    const titleClip: Clip = {
+      ...subtitleClips[0],
+      id: 'title-1',
+      startTime: 2,
+      duration: 6,
+      text: 'Opening Title',
+      subtitleCueId: undefined,
+      subtitleWords: undefined,
+    };
+    const srt = clipsToSrt([titleClip, ...subtitleClips]);
+    assert.ok(!srt.includes('Opening Title'));
+    assert.ok(srt.startsWith('1\n00:00:11,000 --> 00:00:13,000\nあいう'));
+  });
+
+  it('clipsToSrt は字幕クリップが無ければ全 text クリップを対象にする', () => {
+    const clips = generateSubtitleClips(
+      sampleAnalysis(),
+      { startTime: 10, mediaStart: 0, duration: 20 },
+      'track-text-1',
+      cue => `sub-${cue.id}`,
+    ).map(c => ({ ...c, subtitleCueId: undefined, subtitleWords: undefined }));
+    const srt = clipsToSrt(clips);
+    assert.ok(srt.includes('あいう'));
+    assert.ok(srt.includes('えお'));
+  });
+
   it('空入力は空文字', () => {
     assert.equal(cuesToSrt([]), '');
     assert.equal(clipsToSrt([]), '');

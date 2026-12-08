@@ -123,11 +123,19 @@ export function cuesToSrt(cues: SrtCueInput[]): string {
     .join('\n\n') + '\n';
 }
 
-/** text クリップ列を SRT テキストへ変換する (字幕クリップでなくても可) */
+/**
+ * text クリップ列を SRT テキストへ変換する。
+ * 字幕クリップ (subtitleCueId / subtitleWords 付き) が1件でもあれば
+ * それだけを対象にし、タイトル等の通常テキストは含めない。
+ * 字幕クリップが無い場合は全 text クリップを対象にする (手作り字幕用)。
+ */
 export function clipsToSrt(clips: Clip[]): string {
+  const withText = clips.filter(c => c.text);
+  const subtitleClips = withText.filter(
+    c => c.subtitleCueId !== undefined || (c.subtitleWords !== undefined && c.subtitleWords.length > 0),
+  );
+  const targets = subtitleClips.length > 0 ? subtitleClips : withText;
   return cuesToSrt(
-    clips
-      .filter(c => c.text)
-      .map(c => ({ start: c.startTime, end: c.startTime + c.duration, text: c.text as string })),
+    targets.map(c => ({ start: c.startTime, end: c.startTime + c.duration, text: c.text as string })),
   );
 }
