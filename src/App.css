@@ -2544,6 +2544,23 @@
 }
 .script-align-actions { display: flex; gap: 6px; }
 
+/* 文字起こしモデル管理 (Package 7b) */
+.model-section {
+  margin: 4px 0 2px;
+  padding: 6px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: var(--radius-sm);
+  transition: border-color 0.3s, background 0.3s;
+}
+.model-section.highlight {
+  border-color: rgba(232, 196, 118, 0.8);
+  background: rgba(232, 196, 118, 0.08);
+}
+.model-section .analysis-panel-header { margin-bottom: 2px; }
+.model-row .analysis-row-main { flex: 0 1 auto; }
+.model-state-ready { color: #4ade80; font-size: 11px; white-space: nowrap; }
+.model-progress { color: #e8c476; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
 .media-import-status {
   margin: 6px 10px;
   padding: 6px 10px;

@@ -1,0 +1,1 @@
+{"$schema":"../gen/schemas/desktop-schema.json","description":"既定の権限。カスタムコマンド (list_models 等) は invoke ハンドラ経由で許可され、イベント購読は core:default に含まれる。シェルプラグインは使わず、サイドカーは Rust 側で std::process から起動する。","identifier":"default","permissions":["core:default"],"windows":["main"]}

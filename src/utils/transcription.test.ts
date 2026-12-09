@@ -1,100 +1,146 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
+  DEFAULT_MODEL_ID,
   TauriWhisperCppEngine,
   TranscriptionNotImplementedError,
   TranscriptionUnavailableError,
   WebExternalEngine,
+  downloadPercent,
+  formatBytes,
+  getSelectedModelId,
   getTranscriptionEngine,
   isTauriRuntime,
   parseWhisperCppJson,
+  setSelectedModelId,
 } from './transcription.ts';
 
-/** whisper.cpp -oj 形式の手作りサンプル (offsets=ms, t_dtw=センチ秒) */
-function sampleWhisperCppJson() {
-  return {
-    model: { type: 'large-v3-turbo' },
-    params: { language: 'ja' },
-    transcription: [
-      {
-        timestamps: { from: '00:00:00,000', to: '00:00:03,000' },
-        offsets: { from: 0, to: 3000 },
-        text: ' 音に合わせて画面が切り替わる。それが音ハメです。',
-        tokens: [
-          { text: '[_BEG_]', offsets: { from: 0, to: 0 }, id: 50364, p: 0.9 },
-          { text: ' 音', offsets: { from: 0, to: 200 }, t_dtw: 5, id: 1, p: 0.9 },
-          { text: 'に', offsets: { from: 200, to: 400 }, t_dtw: 25, id: 2, p: 0.9 },
-          { text: '合わせて', offsets: { from: 400, to: 1000 }, t_dtw: 45, id: 3, p: 0.9 },
-          { text: '画面', offsets: { from: 1000, to: 1400 }, t_dtw: 105, id: 4, p: 0.9 },
-          { text: 'が', offsets: { from: 1400, to: 1600 }, t_dtw: 145, id: 5, p: 0.9 },
-          { text: '切り替わる', offsets: { from: 1600, to: 2400 }, t_dtw: 165, id: 6, p: 0.9 },
-          { text: '。', offsets: { from: 2400, to: 2500 }, t_dtw: 245, id: 7, p: 0.9 },
-          { text: 'それが', offsets: { from: 2500, to: 2800 }, t_dtw: 255, id: 8, p: 0.9 },
-          { text: '音ハメ', offsets: { from: 2800, to: 3200 }, t_dtw: 285, id: 9, p: 0.9 },
-          { text: 'です', offsets: { from: 3200, to: 3400 }, t_dtw: 325, id: 10, p: 0.9 },
-          { text: '。', offsets: { from: 3400, to: 3500 }, t_dtw: 345, id: 11, p: 0.9 },
-        ],
-      },
-      {
-        timestamps: { from: '00:00:05,000', to: '00:00:06,000' },
-        offsets: { from: 5000, to: 6000 },
-        text: ' ビートを検出します',
-        tokens: [
-          { text: ' ビート', offsets: { from: 5000, to: 5400 }, t_dtw: 505, id: 12, p: 0.9 },
-          { text: 'を', offsets: { from: 5400, to: 5500 }, t_dtw: 545, id: 13, p: 0.9 },
-          { text: '検出', offsets: { from: 5500, to: 5800 }, t_dtw: 555, id: 14, p: 0.9 },
-          { text: 'します', offsets: { from: 5800, to: 6200 }, t_dtw: 585, id: 15, p: 0.9 },
-        ],
-      },
-    ],
-  };
+/**
+ * whisper.cpp v1.9.6 実出力 (ggml-small-q5_1, -dtw small -nfa -ojf)。
+ * narration.mp3 先頭2セグメントの抜粋。t_dtw はセンチ秒で
+ * 「トークンが出力された瞬間」に近い。
+ */
+function realWhisperCppJson(): unknown {
+  return JSON.parse(
+    readFileSync(new URL('./__fixtures__/whispercpp-real-sample.json', import.meta.url), 'utf8'),
+  );
 }
 
-describe('Package 7a — parseWhisperCppJson', () => {
-  it('トークンを文字単位へ再編し、文末とセグメント境界で cue を分ける', () => {
-    const analysis = parseWhisperCppJson(sampleWhisperCppJson(), 'media-1', 100);
+describe('Package 7b — parseWhisperCppJson (実出力)', () => {
+  it('実出力を文字トークン cue へ変換する (セグメント境界で分割)', () => {
+    const analysis = parseWhisperCppJson(realWhisperCppJson(), 'media-1', 100);
     assert.ok(analysis);
     assert.equal(analysis.engine, 'whisper.cpp');
-    assert.equal(analysis.cues.length, 3);
-    assert.equal(analysis.cues[0].text, '音に合わせて画面が切り替わる。');
-    assert.equal(analysis.cues[1].text, 'それが音ハメです。');
-    assert.equal(analysis.cues[2].text, 'ビートを検出します');
-    // 文字トークン: 連結すると cue 文に一致し、時刻は単調
+    assert.equal(analysis.language, 'ja');
+    assert.equal(analysis.cues.length, 2);
+    assert.equal(analysis.cues[0].text, '音に合わせて画面が切り替わるそれが音ハメです');
+    assert.equal(analysis.cues[1].text, 'ビートを検出すればグラフの動きも白に揃います');
     for (const cue of analysis.cues) {
       assert.equal(cue.words.map(w => w.text).join(''), cue.text);
       for (let i = 1; i < cue.words.length; i++) {
-        assert.ok(cue.words[i].start >= cue.words[i - 1].start);
+        assert.ok(cue.words[i].start >= cue.words[i - 1].start, '時刻は単調');
       }
       assert.ok(cue.end > cue.start);
     }
-    // 合わせて (0.4〜1.0) は4文字へ均等配分される (音・に の次から)
-    const awase = analysis.cues[0].words.slice(2, 6);
-    assert.deepEqual(awase.map(w => w.text), ['合', 'わ', 'せ', 'て']);
-    assert.ok(Math.abs(awase[0].start - 0.4) < 1e-9);
-    assert.ok(Math.abs(awase[3].end - 1.0) < 1e-9);
+  });
+
+  it('DTW スパン [直前 t_dtw, 自分 t_dtw] を使う', () => {
+    const analysis = parseWhisperCppJson(realWhisperCppJson(), 'media-1', 100);
+    assert.ok(analysis);
+    const words = analysis.cues[0].words;
+    // 音: t_dtw=20cs。先頭トークンは offsets.from=40ms から開始
+    assert.equal(words[0].text, '音');
+    assert.ok(Math.abs(words[0].start - 0.04) < 1e-9);
+    assert.ok(Math.abs(words[0].end - 0.20) < 1e-9);
+    // に: [0.20, 0.38]
+    assert.equal(words[1].text, 'に');
+    assert.ok(Math.abs(words[1].start - 0.20) < 1e-9);
+    assert.ok(Math.abs(words[1].end - 0.38) < 1e-9);
+    // せて (2文字) は [0.62, 0.76] を均等配分
+    const se = words.find(w => w.text === 'せ');
+    const te = words.find(w => w.text === 'て');
+    assert.ok(se && te);
+    assert.ok(Math.abs(se.start - 0.62) < 1e-9);
+    assert.ok(Math.abs(te.end - 0.76) < 1e-9);
+  });
+
+  it('JSON 文字列入力と engine ラベル指定を受け付ける', () => {
+    const text = JSON.stringify(realWhisperCppJson());
+    const analysis = parseWhisperCppJson(text, 'm', 5, 'whisper.cpp/large-v3-turbo-q5_0');
+    assert.ok(analysis);
+    assert.equal(analysis.engine, 'whisper.cpp/large-v3-turbo-q5_0');
+  });
+
+  it('音楽区間の幻聴 (文字なし cue) は除去し、全部なら null', () => {
+    const bgm = {
+      result: { language: 'ja' },
+      transcription: [{
+        timestamps: { from: '00:00:00,000', to: '00:00:20,000' },
+        offsets: { from: 0, to: 20000 },
+        text: '♪~',
+        tokens: [
+          { text: '[_BEG_]', offsets: { from: 0, to: 0 }, id: 50364, p: 1, t_dtw: -1 },
+          { text: '♪', offsets: { from: 0, to: 10000 }, id: 1, p: 0.98, t_dtw: 258 },
+          { text: '~', offsets: { from: 10000, to: 19660 }, id: 2, p: 1, t_dtw: 1890 },
+        ],
+      }],
+    };
+    assert.equal(parseWhisperCppJson(bgm, 'm'), null);
   });
 
   it('0.8秒超のギャップでも cue が分かれる', () => {
-    const raw = sampleWhisperCppJson();
-    // 2文目の開始を大きく遅らせる (句読点なしでも分かれる)
-    raw.transcription[1].tokens.forEach(t => {
-      if (t.offsets) { t.offsets.from += 3000; t.offsets.to += 3000; }
-    });
-    const analysis = parseWhisperCppJson(raw, 'media-1', 100);
+    const raw = {
+      transcription: [{
+        offsets: { from: 0, to: 9000 },
+        text: ' あ い',
+        tokens: [
+          { text: 'あ', offsets: { from: 0, to: 300 }, id: 1, p: 0.9, t_dtw: 30 },
+          { text: 'い', offsets: { from: 5000, to: 5300 }, id: 2, p: 0.9, t_dtw: 530 },
+        ],
+      }],
+    };
+    const analysis = parseWhisperCppJson(raw, 'm', 1);
     assert.ok(analysis);
-    assert.equal(analysis.cues.length, 3);
-    assert.ok(analysis.cues[2].start >= 8.0);
+    assert.equal(analysis.cues.length, 2);
+    assert.equal(analysis.cues[1].text, 'い');
+    assert.ok(analysis.cues[1].start >= 5.0);
   });
 
   it('使えない入力は null', () => {
     assert.equal(parseWhisperCppJson(null, 'm'), null);
+    assert.equal(parseWhisperCppJson('not json', 'm'), null);
     assert.equal(parseWhisperCppJson({}, 'm'), null);
     assert.equal(parseWhisperCppJson({ transcription: [] }, 'm'), null);
     assert.equal(parseWhisperCppJson({ transcription: [{ tokens: [] }] }, 'm'), null);
   });
 });
 
-describe('Package 7a — TranscriptionEngine', () => {
+describe('Package 7b — モデル管理ヘルパー', () => {
+  it('選択モデルは localStorage キーで保存・取得でき、既定は turbo-q5_0', () => {
+    const store = new Map<string, string>();
+    const fake = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+    };
+    assert.equal(getSelectedModelId(fake), DEFAULT_MODEL_ID);
+    assert.equal(DEFAULT_MODEL_ID, 'large-v3-turbo-q5_0');
+    setSelectedModelId('small', fake);
+    assert.equal(getSelectedModelId(fake), 'small');
+    assert.equal(store.get('cinematic.transcriptionModel'), 'small');
+  });
+
+  it('formatBytes / downloadPercent', () => {
+    assert.equal(formatBytes(574041195), '547 MB');
+    assert.equal(formatBytes(1624555275), '1.5 GB');
+    assert.equal(formatBytes(512), '512 B');
+    assert.equal(downloadPercent(50, 100), 0.5);
+    assert.equal(downloadPercent(200, 100), 1);
+    assert.equal(downloadPercent(10, 0), 0);
+  });
+});
+
+describe('Package 7b — TranscriptionEngine', () => {
   it('Node 環境では Tauri 判定は false で Web エンジンが選ばれる', () => {
     assert.equal(isTauriRuntime(), false);
     const engine = getTranscriptionEngine();
@@ -108,6 +154,7 @@ describe('Package 7a — TranscriptionEngine', () => {
       engine.transcribe({ mediaId: 'm', wav: new Uint8Array(0), language: 'ja' }),
       (err: unknown) => err instanceof TranscriptionUnavailableError && /Tauri/.test((err as Error).message),
     );
+    await engine.cancel(); // 例外なく終わる
   });
 
   it('Tauri エンジンは非 Tauri 環境で Unavailable を投げる', async () => {
@@ -117,6 +164,7 @@ describe('Package 7a — TranscriptionEngine', () => {
       engine.transcribe({ mediaId: 'm', wav: new Uint8Array(0), language: 'ja' }),
       TranscriptionUnavailableError,
     );
+    await engine.cancel();
     assert.ok(TranscriptionNotImplementedError.prototype instanceof Error);
   });
 });

@@ -10,7 +10,21 @@ import { audioEngine } from '../utils/audioEngine.ts';
 import { detectBeats } from '../utils/beatDetect.ts';
 import { generateMusicSyncSuggestions } from '../utils/musicSync.ts';
 import { alignScriptToAnalysis } from '../utils/scriptAlign.ts';
-import { getTranscriptionEngine } from '../utils/transcription.ts';
+import {
+  TauriWhisperCppEngine,
+  cancelModelDownload,
+  deleteTranscriptionModel,
+  downloadPercent,
+  downloadTranscriptionModel,
+  formatBytes,
+  getSelectedModelId,
+  getTranscriptionEngine,
+  isTauriRuntime,
+  listTranscriptionModels,
+  listenTauriEvent,
+  setSelectedModelId,
+  type TranscriptionModelInfo,
+} from '../utils/transcription.ts';
 import { encodeWav16kMono } from '../utils/wavEncode.ts';
 import type { TranscriptAnalysis } from '../types.ts';
 
@@ -326,6 +340,15 @@ export function MediaLibrary() {
   const [selectedMediaId, setSelectedMediaId] = useState<string | null>(null);
   const [detectingMediaId, setDetectingMediaId] = useState<string | null>(null);
   const [transcribingMediaId, setTranscribingMediaId] = useState<string | null>(null);
+  const [transcribeProgress, setTranscribeProgress] = useState<number | null>(null);
+  // 文字起こしモデル管理 (Package 7b, Tauri 版のみ)
+  const tauriAvailable = isTauriRuntime();
+  const [models, setModels] = useState<TranscriptionModelInfo[]>([]);
+  const [selectedModelId, setSelectedModelIdState] = useState<string>(() => getSelectedModelId());
+  const [downloadingIds, setDownloadingIds] = useState<Record<string, boolean>>({});
+  const [modelProgress, setModelProgress] = useState<Record<string, { downloaded: number; total: number }>>({});
+  const [modelHighlight, setModelHighlight] = useState(false);
+  const modelSectionRef = useRef<HTMLDivElement>(null);
   // DTW 補正 (Package 7a): DTW 時刻が約75ms早い実測への初期補正。既定ON
   const [dtwShiftEnabled, setDtwShiftEnabled] = useState(true);
   const [scriptForId, setScriptForId] = useState<string | null>(null);
@@ -430,7 +453,69 @@ export function MediaLibrary() {
     }
   };
 
-  // ── 文字起こし (Package 7a: エンジン抽象化。実体は 7b のサイドカー) ──
+  // ── 文字起こしモデル管理 (Package 7b) ────────────────────────
+  const refreshModels = async () => {
+    if (!tauriAvailable) return;
+    try {
+      setModels(await listTranscriptionModels());
+    } catch (err) {
+      showAnalysisStatus(
+        `モデル一覧を取得できませんでした: ${err instanceof Error ? err.message : '不明なエラー'}`,
+        'error',
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (!tauriAvailable) return;
+    void refreshModels();
+    let unlisten: (() => void) | null = null;
+    let active = true;
+    listenTauriEvent<{ id: string; downloaded: number; total: number }>(
+      'model-download-progress',
+      p => setModelProgress(prev => ({ ...prev, [p.id]: { downloaded: p.downloaded, total: p.total } })),
+    ).then(fn => { if (active) unlisten = fn; else fn(); }).catch(() => { /* 購読失敗時は進捗なしで続行 */ });
+    return () => { active = false; unlisten?.(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tauriAvailable]);
+
+  const handleDownloadModel = async (id: string) => {
+    if (downloadingIds[id]) return;
+    setDownloadingIds(prev => ({ ...prev, [id]: true }));
+    try {
+      await downloadTranscriptionModel(id);
+      showAnalysisStatus('モデルのダウンロードが完了しました', 'success');
+    } catch (err) {
+      showAnalysisStatus(err instanceof Error ? err.message : 'ダウンロードに失敗しました', 'error');
+    } finally {
+      setDownloadingIds(prev => ({ ...prev, [id]: false }));
+      void refreshModels();
+    }
+  };
+
+  const handleDeleteModel = async (id: string) => {
+    try {
+      await deleteTranscriptionModel(id);
+      showAnalysisStatus('モデルを削除しました', 'success');
+    } catch (err) {
+      showAnalysisStatus(err instanceof Error ? err.message : 'モデルを削除できませんでした', 'error');
+    } finally {
+      void refreshModels();
+    }
+  };
+
+  const handleSelectModel = (id: string) => {
+    setSelectedModelIdState(id);
+    setSelectedModelId(id);
+  };
+
+  const focusModelSection = () => {
+    modelSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setModelHighlight(true);
+    setTimeout(() => setModelHighlight(false), 2400);
+  };
+
+  // ── 文字起こし (Package 7b: whisper.cpp サイドカー) ──────────
   const handleTranscribe = async (item: MediaItem) => {
     if (transcribingMediaId) return;
     const engine = getTranscriptionEngine();
@@ -442,7 +527,17 @@ export function MediaLibrary() {
       analysisJsonInputRef.current?.click();
       return;
     }
+    const selected = models.find(m => m.id === selectedModelId);
+    if (!selected || selected.state !== 'ready') {
+      showAnalysisStatus(
+        '文字起こしモデルが未ダウンロードです。下のモデル管理からダウンロードしてください',
+        'info',
+      );
+      focusModelSection();
+      return;
+    }
     setTranscribingMediaId(item.id);
+    setTranscribeProgress(0);
     try {
       const buffer = audioEngine.getBuffer(item.id) ?? await audioEngine.load(item);
       if (!buffer) {
@@ -452,9 +547,18 @@ export function MediaLibrary() {
       const channels: Float32Array[] = [];
       for (let ch = 0; ch < buffer.numberOfChannels; ch++) channels.push(buffer.getChannelData(ch));
       const wav = encodeWav16kMono(channels, buffer.sampleRate);
-      const analysis = await engine.transcribe({ mediaId: item.id, wav, language: 'ja' });
+      const analysis = await engine.transcribe({
+        mediaId: item.id,
+        wav,
+        language: 'ja',
+        modelId: selectedModelId,
+        onProgress: p => setTranscribeProgress(p),
+      });
       dispatch({ type: 'ADD_TRANSCRIPT_ANALYSIS', analysis });
-      showAnalysisStatus(`文字起こしが完了しました（字幕${analysis.cues.length}件）`, 'success');
+      showAnalysisStatus(
+        `文字起こしが完了しました（字幕${analysis.cues.length}件）。「字幕生成」でタイムラインへ配置できます`,
+        'success',
+      );
     } catch (err) {
       showAnalysisStatus(
         err instanceof Error ? err.message : '文字起こしに失敗しました',
@@ -462,6 +566,15 @@ export function MediaLibrary() {
       );
     } finally {
       setTranscribingMediaId(null);
+      setTranscribeProgress(null);
+    }
+  };
+
+  const handleCancelTranscribe = async () => {
+    try {
+      await new TauriWhisperCppEngine().cancel();
+    } catch {
+      // キャンセル失敗は文字起こし側のエラー表示に委ねる
     }
   };
 
@@ -807,6 +920,76 @@ export function MediaLibrary() {
           />
           <span className="analysis-row-main">{ducking.amountDb} dB</span>
         </div>
+        {tauriAvailable && (
+          <div
+            ref={modelSectionRef}
+            className={`model-section${modelHighlight ? ' highlight' : ''}`}
+            data-testid="model-section"
+          >
+            <div className="analysis-panel-header">
+              <span>文字起こしモデル</span>
+              <span className="analysis-panel-target">初回のみダウンロード</span>
+            </div>
+            {models.map(m => {
+              const progress = modelProgress[m.id];
+              const downloading = !!downloadingIds[m.id];
+              const pct = progress ? downloadPercent(progress.downloaded, progress.total) : 0;
+              return (
+                <div key={m.id} className="analysis-row model-row">
+                  <label className="analysis-check" title="このモデルを既定にする">
+                    <input
+                      type="radio"
+                      name="transcription-model"
+                      data-testid={`model-select-${m.id}`}
+                      checked={selectedModelId === m.id}
+                      onChange={() => handleSelectModel(m.id)}
+                    />
+                    <span className="analysis-row-main">{m.label}</span>
+                  </label>
+                  <span className="analysis-row-main">{formatBytes(m.sizeBytes)}</span>
+                  {m.state === 'ready' && !downloading && (
+                    <>
+                      <span className="model-state-ready">準備完了</span>
+                      <button
+                        className="analysis-row-btn"
+                        data-testid={`model-delete-${m.id}`}
+                        onClick={() => void handleDeleteModel(m.id)}
+                        title="このモデルを削除する"
+                      >
+                        削除
+                      </button>
+                    </>
+                  )}
+                  {downloading && (
+                    <>
+                      <span className="model-progress" data-testid={`model-progress-${m.id}`}>
+                        {Math.round(pct * 100)}%
+                      </span>
+                      <button
+                        className="analysis-row-btn"
+                        data-testid={`model-cancel-${m.id}`}
+                        onClick={() => void cancelModelDownload(m.id)}
+                        title="ダウンロードを中止する（再開できます）"
+                      >
+                        中止
+                      </button>
+                    </>
+                  )}
+                  {m.state !== 'ready' && !downloading && (
+                    <button
+                      className="analysis-row-btn primary"
+                      data-testid={`model-download-${m.id}`}
+                      onClick={() => void handleDownloadModel(m.id)}
+                      title={m.state === 'partial' ? '途中から再開する' : 'モデルをダウンロードする'}
+                    >
+                      {m.state === 'partial' ? '再開' : 'ダウンロード'}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
         {mediaItems.filter(m => m.type === 'audio').map(item => (
           <div key={`detect-${item.id}`} className="analysis-row">
             <span className="analysis-row-main">♩ {item.name}</span>
@@ -819,15 +1002,61 @@ export function MediaLibrary() {
             >
               {detectingMediaId === item.id ? '検出中…' : 'ビート検出'}
             </button>
-            <button
-              className="analysis-row-btn"
-              data-testid={`transcribe-${item.id}`}
-              disabled={transcribingMediaId !== null}
-              onClick={() => void handleTranscribe(item)}
-              title="この音声素材を文字起こしする (Tauri版で有効)"
-            >
-              {transcribingMediaId === item.id ? '文字起こし中…' : '文字起こし'}
-            </button>
+            {transcribingMediaId === item.id ? (
+              <>
+                <span className="model-progress" data-testid="transcribe-progress">
+                  {transcribeProgress !== null ? `${Math.round(transcribeProgress * 100)}%` : '…'}
+                </span>
+                <button
+                  className="analysis-row-btn"
+                  data-testid="transcribe-cancel"
+                  onClick={() => void handleCancelTranscribe()}
+                  title="文字起こしを中止する"
+                >
+                  中止
+                </button>
+              </>
+            ) : (
+              <button
+                className="analysis-row-btn"
+                data-testid={`transcribe-${item.id}`}
+                disabled={transcribingMediaId !== null}
+                onClick={() => void handleTranscribe(item)}
+                title="この音声素材を文字起こしする (Tauri版で有効)"
+              >
+                文字起こし
+              </button>
+            )}
+          </div>
+        ))}
+        {mediaItems.filter(m => m.type === 'video').map(item => (
+          <div key={`transcribe-video-${item.id}`} className="analysis-row">
+            <span className="analysis-row-main">🎬 {item.name}</span>
+            {transcribingMediaId === item.id ? (
+              <>
+                <span className="model-progress" data-testid="transcribe-progress">
+                  {transcribeProgress !== null ? `${Math.round(transcribeProgress * 100)}%` : '…'}
+                </span>
+                <button
+                  className="analysis-row-btn"
+                  data-testid="transcribe-cancel"
+                  onClick={() => void handleCancelTranscribe()}
+                  title="文字起こしを中止する"
+                >
+                  中止
+                </button>
+              </>
+            ) : (
+              <button
+                className="analysis-row-btn"
+                data-testid={`transcribe-${item.id}`}
+                disabled={transcribingMediaId !== null}
+                onClick={() => void handleTranscribe(item)}
+                title="動画の音声を抽出して文字起こしする (Tauri版で有効)"
+              >
+                文字起こし
+              </button>
+            )}
           </div>
         ))}
         {analyses.beats.map(b => (

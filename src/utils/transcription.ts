@@ -1,10 +1,18 @@
-// Cinematic Studio AI — 文字起こしエンジン抽象化 (Package 7a)
+// Cinematic Studio AI — 文字起こしエンジン抽象化 + whisper.cpp 接続 (Package 7b)
 //
-// Package 7b で whisper.cpp サイドカーを接続するための境界。
-// 7a の時点では Web 版は利用不可 (解析 JSON 取込へ誘導) で、
-// Tauri 版もサイドカー未接続のため未実装エラーを返す。
-// whisper.cpp の JSON 出力を TranscriptAnalysis へ変換する
-// parseWhisperCppJson は 7a で実装・テスト済みにしておく。
+// Web 版は利用不可 (解析 JSON 取込へ誘導)。Tauri 版は Rust コマンド経由で
+// whisper.cpp サイドカー (whisper-cli) を実行し、-ojf JSON を
+// parseWhisperCppJson で TranscriptAnalysis へ変換する。
+//
+// 実バイナリ検証 (whisper.cpp v1.9.6, 2026-12-09 VM 実測):
+// - トークンは -ojf (full) のときだけ JSON に含まれる
+// - t_dtw はセンチ秒。意味は「トークンが出力された瞬間」に近く、
+//   トークン開始は直前トークンの t_dtw が最も WhisperX 強制
+//   アラインメントに近かった (平均絶対誤差 100.8ms、+75ms 補正後 68.3ms)
+// - offsets (t0/t1) は日本語の文字タイミングでは DTW より粗い (171.7ms)
+// - DTW は flash attention 有効だと無効化されるため -nfa が必須
+// - --vad 有効時はトークン時刻が VAD 除去区間ぶん累積的にずれるため
+//   既定では使わない (幻聴対策はパーサー側の文字なし cue 除去で行う)
 
 import type { SubtitleCue, TranscriptAnalysis } from '../types.ts';
 import { normalizeTokens } from './analysisImport.ts';
@@ -14,6 +22,8 @@ export interface TranscriptionRequest {
   /** 16kHz モノラル WAV (wavEncode.encodeWav16kMono の出力) */
   wav: Uint8Array;
   language: string;
+  /** 使用モデル ID (Tauri 版のみ)。省略時は選択中モデル */
+  modelId?: string;
   onProgress?: (progress: number) => void;
 }
 
@@ -22,6 +32,7 @@ export interface TranscriptionEngine {
   label: string;
   isAvailable(): boolean;
   transcribe(req: TranscriptionRequest): Promise<TranscriptAnalysis>;
+  cancel(): Promise<void>;
 }
 
 /** この環境では内蔵文字起こしを使えない (Web 版など) */
@@ -32,7 +43,7 @@ export class TranscriptionUnavailableError extends Error {
   }
 }
 
-/** Tauri 環境だがサイドカー接続が未実装 (Package 7b で接続する) */
+/** Tauri 環境だがサイドカー接続が未実装 (互換のため残す) */
 export class TranscriptionNotImplementedError extends Error {
   constructor(message = '文字起こしサイドカーは Package 7b で接続されます。現在は解析JSON取込をご利用ください。') {
     super(message);
@@ -47,6 +58,97 @@ export function isTauriRuntime(): boolean {
   return '__TAURI_INTERNALS__' in w || '__TAURI__' in w;
 }
 
+// ── モデル管理 (純粋ヘルパー) ────────────────────────────────
+
+export type ModelState = 'missing' | 'ready' | 'partial';
+
+export interface TranscriptionModelInfo {
+  id: string;
+  label: string;
+  fileName: string;
+  sizeBytes: number;
+  sha256: string;
+  state: ModelState;
+  downloadedBytes: number;
+}
+
+export const MODEL_STORAGE_KEY = 'cinematic.transcriptionModel';
+export const DEFAULT_MODEL_ID = 'large-v3-turbo-q5_0';
+
+export function getSelectedModelId(storage?: Pick<Storage, 'getItem'>): string {
+  try {
+    const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : undefined);
+    return s?.getItem(MODEL_STORAGE_KEY) || DEFAULT_MODEL_ID;
+  } catch {
+    return DEFAULT_MODEL_ID;
+  }
+}
+
+export function setSelectedModelId(id: string, storage?: Pick<Storage, 'setItem'>): void {
+  try {
+    const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : undefined);
+    s?.setItem(MODEL_STORAGE_KEY, id);
+  } catch {
+    // localStorage が使えない環境では既定値のままにする
+  }
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '-';
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KB', 'MB', 'GB'];
+  let v = bytes / 1024;
+  let u = 0;
+  while (v >= 1024 && u < units.length - 1) { v /= 1024; u++; }
+  return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[u]}`;
+}
+
+/** ダウンロード進捗 0..1 (total 不明時は 0) */
+export function downloadPercent(downloaded: number, total: number): number {
+  if (total <= 0) return 0;
+  return Math.min(1, Math.max(0, downloaded / total));
+}
+
+// ── Tauri invoke ラッパー (動的 import で Web ビルドを汚さない) ──
+
+type InvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+
+async function loadInvoke(): Promise<InvokeFn> {
+  const core = await import('@tauri-apps/api/core');
+  return core.invoke as InvokeFn;
+}
+
+export async function listTranscriptionModels(): Promise<TranscriptionModelInfo[]> {
+  const invoke = await loadInvoke();
+  return invoke<TranscriptionModelInfo[]>('list_models');
+}
+
+export async function downloadTranscriptionModel(id: string): Promise<void> {
+  const invoke = await loadInvoke();
+  await invoke('download_model', { id });
+}
+
+export async function cancelModelDownload(id: string): Promise<void> {
+  const invoke = await loadInvoke();
+  await invoke('cancel_download', { id });
+}
+
+export async function deleteTranscriptionModel(id: string): Promise<void> {
+  const invoke = await loadInvoke();
+  await invoke('delete_model', { id });
+}
+
+/** Rust からのイベント購読。戻り値は解除関数 */
+export async function listenTauriEvent<T>(
+  event: string,
+  handler: (payload: T) => void,
+): Promise<() => void> {
+  const ev = await import('@tauri-apps/api/event');
+  return ev.listen<T>(event, e => handler(e.payload));
+}
+
+// ── エンジン実装 ─────────────────────────────────────────────
+
 export class WebExternalEngine implements TranscriptionEngine {
   id = 'web-external';
   label = '外部解析の取込 (Web 版)';
@@ -58,6 +160,8 @@ export class WebExternalEngine implements TranscriptionEngine {
   async transcribe(_req: TranscriptionRequest): Promise<TranscriptAnalysis> {
     throw new TranscriptionUnavailableError();
   }
+
+  async cancel(): Promise<void> { /* Web 版では何もしない */ }
 }
 
 export class TauriWhisperCppEngine implements TranscriptionEngine {
@@ -70,22 +174,41 @@ export class TauriWhisperCppEngine implements TranscriptionEngine {
 
   async transcribe(req: TranscriptionRequest): Promise<TranscriptAnalysis> {
     if (!this.isAvailable()) throw new TranscriptionUnavailableError();
-    const raw = await this.runSidecar(req);
-    const analysis = parseWhisperCppJson(raw, req.mediaId);
-    if (!analysis) {
-      throw new Error('文字起こし結果を読み取れませんでした');
+    const modelId = req.modelId ?? getSelectedModelId();
+    const invoke = await loadInvoke();
+
+    let unlisten: (() => void) | null = null;
+    if (req.onProgress) {
+      try {
+        unlisten = await listenTauriEvent<{ percent: number }>(
+          'transcribe-progress',
+          p => req.onProgress?.(Math.min(1, Math.max(0, p.percent / 100))),
+        );
+      } catch {
+        unlisten = null; // 進捗購読に失敗しても文字起こし自体は続ける
+      }
     }
-    return analysis;
+    try {
+      const wavPath = await invoke<string>('save_temp_wav', { bytes: Array.from(req.wav) });
+      const jsonText = await invoke<string>('transcribe', {
+        wavPath,
+        modelId,
+        language: req.language,
+      });
+      const analysis = parseWhisperCppJson(jsonText, req.mediaId, Date.now(), `whisper.cpp/${modelId}`);
+      if (!analysis) {
+        throw new Error('発話を検出できませんでした（無音または音楽のみの素材の可能性があります）');
+      }
+      return analysis;
+    } finally {
+      unlisten?.();
+    }
   }
 
-  /**
-   * Package 7b で実装するサイドカー実行部:
-   * 1. appDataDir へ一時 WAV を書く
-   * 2. externalBin の whisper-cli を --dtw 付きで起動し JSON を受け取る
-   * 3. 進捗は標準エラーの進捗行から onProgress へ流す
-   */
-  private async runSidecar(_req: TranscriptionRequest): Promise<unknown> {
-    throw new TranscriptionNotImplementedError();
+  async cancel(): Promise<void> {
+    if (!this.isAvailable()) return;
+    const invoke = await loadInvoke();
+    await invoke('cancel_transcribe');
   }
 }
 
@@ -93,7 +216,7 @@ export function getTranscriptionEngine(): TranscriptionEngine {
   return isTauriRuntime() ? new TauriWhisperCppEngine() : new WebExternalEngine();
 }
 
-// ── whisper.cpp JSON (-oj) の変換 ────────────────────────────
+// ── whisper.cpp JSON (-ojf) の変換 ───────────────────────────
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -111,26 +234,76 @@ function parseTimestamp(v: unknown): number | null {
   return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4].padEnd(3, '0')) / 1000;
 }
 
-/**
- * トークンの時刻 (秒) を取り出す。
- * 優先順位: offsets (ミリ秒) > t_dtw (センチ秒) > timestamps。
- * t_dtw の単位は whisper.cpp の token データ仕様 (センチ秒)。
- * 7b で固定するリリースの実出力で再検証する。
- */
-function tokenTimeSec(token: Record<string, unknown>, key: 'from' | 'to'): number | null {
-  if (isRecord(token.offsets)) {
-    const ms = finiteNumber(token.offsets[key]);
-    if (ms !== null) return ms / 1000;
-  }
-  if (key === 'from') {
-    const dtw = finiteNumber(token.t_dtw);
-    if (dtw !== null && dtw >= 0) return dtw / 100;
-  }
-  if (isRecord(token.timestamps)) {
-    return parseTimestamp(token.timestamps[key]);
-  }
-  return null;
+interface TokenSpan {
+  text: string;
+  start: number;
+  end: number;
+  /** 直前トークンとの間に長い無音がある (cue を分ける) */
+  splitBefore: boolean;
 }
+
+/**
+ * セグメント内トークン列の時刻スパン。
+ * DTW (t_dtw, センチ秒) がある場合は [直前トークンの t_dtw, 自分の t_dtw]
+ * を使う (実測で最も正確)。無い場合は offsets (ms) → timestamps の順。
+ */
+function segmentTokenSpans(seg: Record<string, unknown>): TokenSpan[] {
+  const tokens = Array.isArray(seg.tokens) ? seg.tokens : [];
+  const spans: TokenSpan[] = [];
+  let prevDtwSec: number | null = null;
+  let prevStart = 0;
+  let prevOffTo: number | null = null;
+
+  for (const tok of tokens) {
+    if (!isRecord(tok) || typeof tok.text !== 'string') continue;
+    const text = tok.text;
+    if (text.startsWith('[_')) continue; // [_BEG_] / [_TT_..] 等の特殊トークン
+    const chars = Array.from(text).filter(ch => ch !== ' ' && ch !== '　');
+    if (chars.length === 0) continue;
+
+    const dtwRaw = finiteNumber(tok.t_dtw);
+    const dtwSec = dtwRaw !== null && dtwRaw >= 0 ? dtwRaw / 100 : null;
+    const offFrom = isRecord(tok.offsets) ? finiteNumber(tok.offsets.from) : null;
+    const offTo = isRecord(tok.offsets) ? finiteNumber(tok.offsets.to) : null;
+    const tsFrom = isRecord(tok.timestamps) ? parseTimestamp(tok.timestamps.from) : null;
+    const tsTo = isRecord(tok.timestamps) ? parseTimestamp(tok.timestamps.to) : null;
+
+    let start: number | null;
+    let end: number | null;
+    if (dtwSec !== null) {
+      end = dtwSec;
+      start = prevDtwSec ?? (offFrom !== null ? offFrom / 1000 : tsFrom);
+    } else {
+      start = offFrom !== null ? offFrom / 1000 : tsFrom;
+      end = offTo !== null ? offTo / 1000 : tsTo;
+    }
+    if (start === null && end === null) continue;
+    if (start === null) start = Math.max(0, (end as number) - 0.05 * chars.length);
+    if (end === null || end <= start) end = start + 0.05 * chars.length;
+    start = Math.max(start, prevStart);
+    if (end <= start) end = start + 0.05 * chars.length;
+
+    // DTW スパンは無音区間を吸収してしまうため、無音ギャップの検出は
+    // offsets (t0/t1) の間隔で行い、開始も offsets 側へ寄せる
+    let splitBefore = false;
+    if (offFrom !== null && prevOffTo !== null && (offFrom - prevOffTo) / 1000 > CUE_GAP_SPLIT_SEC) {
+      splitBefore = true;
+      start = Math.max(start, offFrom / 1000);
+      if (end <= start) end = start + 0.05 * chars.length;
+    }
+
+    spans.push({ text: chars.join(''), start, end, splitBefore });
+    if (dtwSec !== null) prevDtwSec = dtwSec;
+    if (offTo !== null) prevOffTo = offTo;
+    prevStart = start;
+  }
+  return spans;
+}
+
+const SENTENCE_ENDERS = new Set(['。', '！', '？', '!', '?', '.', '…']);
+/** cue を分ける無音ギャップの閾値 (秒) */
+export const CUE_GAP_SPLIT_SEC = 0.8;
+const HAS_LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
 
 interface CharToken {
   text: string;
@@ -138,21 +311,27 @@ interface CharToken {
   end: number;
 }
 
-const SENTENCE_ENDERS = new Set(['。', '！', '？', '!', '?', '.', '…']);
-/** cue を分ける無音ギャップの閾値 (秒) */
-export const CUE_GAP_SPLIT_SEC = 0.8;
-
 /**
- * whisper.cpp の -oj JSON を TranscriptAnalysis へ変換する。
+ * whisper.cpp の -ojf JSON を TranscriptAnalysis へ変換する。
  * トークンは文字単位へ再編し、文末句読点・0.8 秒超のギャップ・
- * セグメント境界で cue を分ける。使えない入力には null。
+ * セグメント境界で cue を分ける。文字・数字を含まない cue
+ * (音楽区間の「♪~」等の幻聴) は除去する。使えない入力には null。
  */
 export function parseWhisperCppJson(
   raw: unknown,
   mediaId: string,
   now: number = Date.now(),
+  engineLabel: string = 'whisper.cpp',
 ): TranscriptAnalysis | null {
-  if (!isRecord(raw) || !Array.isArray(raw.transcription)) return null;
+  let data: unknown = raw;
+  if (typeof raw === 'string') {
+    try { data = JSON.parse(raw); } catch { return null; }
+  }
+  if (!isRecord(data) || !Array.isArray(data.transcription)) return null;
+
+  const language = isRecord(data.result) && typeof data.result.language === 'string'
+    ? data.result.language
+    : 'ja';
 
   const cues: SubtitleCue[] = [];
   let current: CharToken[] = [];
@@ -160,7 +339,7 @@ export function parseWhisperCppJson(
   const flush = () => {
     if (current.length === 0) return;
     const text = current.map(c => c.text).join('').trim();
-    if (text.length === 0) { current = []; return; }
+    if (text.length === 0 || !HAS_LETTER_OR_DIGIT.test(text)) { current = []; return; }
     const start = current[0].start;
     const end = Math.max(current[current.length - 1].end, start + 0.01);
     cues.push({
@@ -173,24 +352,15 @@ export function parseWhisperCppJson(
     current = [];
   };
 
-  for (const seg of raw.transcription) {
+  for (const seg of data.transcription) {
     if (!isRecord(seg)) continue;
-    const tokens = Array.isArray(seg.tokens) ? seg.tokens : [];
-    for (const tok of tokens) {
-      if (!isRecord(tok) || typeof tok.text !== 'string') continue;
-      const text = tok.text;
-      if (text.startsWith('[_')) continue; // [_BEG_] 等の特殊トークン
-      const start = tokenTimeSec(tok, 'from');
-      const endRaw = tokenTimeSec(tok, 'to');
-      if (start === null) continue;
-      const end = endRaw !== null && endRaw > start ? endRaw : start + 0.05;
-
-      // 先頭空白などの空白文字は時刻配分から外す (whisper トークンは先頭空白付きが多い)
-      const chars = Array.from(text).filter(ch => ch !== ' ' && ch !== '　');
-      const span = end - start;
+    for (const span of segmentTokenSpans(seg)) {
+      if (span.splitBefore) flush();
+      const chars = Array.from(span.text);
+      const dur = span.end - span.start;
       chars.forEach((ch, i) => {
-        const charStart = start + (span * i) / Math.max(1, chars.length);
-        const charEnd = start + (span * (i + 1)) / Math.max(1, chars.length);
+        const charStart = span.start + (dur * i) / chars.length;
+        const charEnd = span.start + (dur * (i + 1)) / chars.length;
         const prev = current[current.length - 1];
         if (prev && charStart - prev.end > CUE_GAP_SPLIT_SEC) flush();
         current.push({ text: ch, start: charStart, end: charEnd });
@@ -206,8 +376,8 @@ export function parseWhisperCppJson(
   return {
     id: `transcript-whispercpp-${mediaId}-${now}`,
     mediaId,
-    engine: 'whisper.cpp',
-    language: 'ja',
+    engine: engineLabel,
+    language,
     cues,
     createdAt: now,
   };

@@ -9,6 +9,11 @@ lerna-debug.log*
 
 node_modules
 dist
+
+# Tauri (Package 7b): サイドカー実体とビルド成果物は含めない
+src-tauri/target/
+src-tauri/binaries/whisper-cli*
+src-tauri/gen/
 dist-ssr
 *.local
 

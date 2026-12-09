@@ -8,14 +8,19 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
     "test": "node --experimental-strip-types --test src/utils/interpolation.test.ts src/utils/mediaManager.test.ts src/utils/mediaAudit.test.ts src/utils/projectFile.test.ts src/utils/audioEngine.test.ts src/utils/frameState.test.ts src/utils/exportPlan.test.ts src/utils/audioMixdown.test.ts src/utils/analysisImport.test.ts src/utils/subtitles.test.ts src/utils/snapTargets.test.ts src/utils/compositor.test.ts src/utils/beatDetect.test.ts src/utils/musicSync.test.ts src/utils/ducking.test.ts src/utils/scriptAlign.test.ts src/utils/wavEncode.test.ts src/utils/transcription.test.ts"
   },
   "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
     "mediabunny": "^1.66.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
     "@types/node": "^24.19.2",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
