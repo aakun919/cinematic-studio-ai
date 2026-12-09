@@ -185,4 +185,42 @@ describe('Package 5 — ProjectFile v2 (analyses)', () => {
     const file = serializeProject(editedState(), 1000);
     assert.equal(parseProjectFile({ ...file, version: 3 }), null);
   });
+
+  it('ducking 設定が往復で保持され、スライスと復元へ届く (Package 7a)', () => {
+    const state: EditorState = {
+      ...editedState(),
+      ducking: { enabled: true, amountDb: -18 },
+    };
+    const parsed = parseProjectFile(JSON.parse(JSON.stringify(serializeProject(state, 1000))));
+    assert.ok(parsed);
+    assert.deepEqual(parsed.ducking, { enabled: true, amountDb: -18 });
+    const slice = projectToStateSlice(parsed);
+    assert.deepEqual(slice.ducking, { enabled: true, amountDb: -18 });
+    const restored = editorReducer(initialState, { type: 'RESTORE_PROJECT', slice });
+    assert.deepEqual(restored.ducking, { enabled: true, amountDb: -18 });
+  });
+
+  it('ducking が欠落・不正な v2 は既定値 (OFF / -12dB) になる', () => {
+    const file = serializeProject(editedState(), 1000);
+    const { ducking: _dropped, ...withoutDucking } = file;
+    const parsedMissing = parseProjectFile(withoutDucking);
+    assert.ok(parsedMissing);
+    assert.deepEqual(parsedMissing.ducking, { enabled: false, amountDb: -12 });
+
+    const parsedBad = parseProjectFile({ ...file, ducking: { enabled: 'yes', amountDb: 'loud' } });
+    assert.ok(parsedBad);
+    assert.deepEqual(parsedBad.ducking, { enabled: false, amountDb: -12 });
+
+    const parsedClamped = parseProjectFile({ ...file, ducking: { enabled: true, amountDb: -99 } });
+    assert.ok(parsedClamped);
+    assert.deepEqual(parsedClamped.ducking, { enabled: true, amountDb: -24 });
+  });
+
+  it('v1 ファイルの ducking は既定値になる', () => {
+    const file = serializeProject(editedState(), 1000);
+    const { analyses: _a, ducking: _d, ...rest } = file;
+    const parsed = parseProjectFile({ ...rest, version: 1 });
+    assert.ok(parsed);
+    assert.deepEqual(parsed.ducking, { enabled: false, amountDb: -12 });
+  });
 });

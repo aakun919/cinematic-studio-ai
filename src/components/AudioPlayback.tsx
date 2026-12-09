@@ -14,12 +14,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useEditorStore } from '../store.ts';
 import { audioEngine, planAudioSegments } from '../utils/audioEngine.ts';
+import { fadeEnvelopePoints } from '../utils/audioMixdown.ts';
+import {
+  segmentEnvelopeWithDucking, speechRangesForState, transcriptSourceMediaIds,
+} from '../utils/ducking.ts';
 
 const SEEK_THRESHOLD_SEC = 0.35;
 
 export function AudioPlayback() {
   const { state } = useEditorStore();
-  const { isPlaying, currentTime, tracks, mediaItems } = state;
+  const { isPlaying, currentTime, tracks, mediaItems, ducking, analyses } = state;
 
   const stateRef = useRef(state);
   useEffect(() => {
@@ -32,7 +36,17 @@ export function AudioPlayback() {
   const scheduleFromNow = useCallback(() => {
     const s = stateRef.current;
     const segments = planAudioSegments(s.tracks, s.mediaItems, s.currentTime);
-    audioEngine.play(segments, s.currentTime);
+    // ダッキング有効時はミックスダウンと同一の合成エンベロープを渡す (Package 7a)
+    let envelopes: Map<string, ReturnType<typeof fadeEnvelopePoints>> | undefined;
+    if (s.ducking.enabled) {
+      const speechRanges = speechRangesForState(s.tracks, s.analyses);
+      const transcriptIds = transcriptSourceMediaIds(s.analyses);
+      envelopes = new Map(segments.map(seg => [
+        seg.clipId,
+        segmentEnvelopeWithDucking(seg, fadeEnvelopePoints(seg), speechRanges, s.ducking, transcriptIds),
+      ]));
+    }
+    audioEngine.play(segments, s.currentTime, envelopes);
   }, []);
 
   // 音声素材の先読みデコード (URL がある実ファイルのみ)
@@ -54,7 +68,7 @@ export function AudioPlayback() {
     }
     void audioEngine.resume();
     scheduleFromNow();
-  }, [isPlaying, tracks, mediaItems, readyTick, scheduleFromNow]);
+  }, [isPlaying, tracks, mediaItems, readyTick, ducking, analyses, scheduleFromNow]);
 
   // 再生中のシーク検出 (エンジンの想定時刻とヘッドが乖離したら再スケジュール)
   const playingRef = useRef(isPlaying);

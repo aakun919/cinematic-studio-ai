@@ -40,7 +40,7 @@ function formatBytes(bytes: number): string {
 
 function ExportModalDialog({ onClose }: { onClose: () => void }) {
   const { state, dispatch } = useEditorStore();
-  const { exportSettings, tracks, transitions, keyframes, mediaItems, aspectRatio, projectName } = state;
+  const { exportSettings, tracks, transitions, keyframes, mediaItems, aspectRatio, projectName, ducking, analyses } = state;
 
   const [decision, setDecision] = useState<ExportDecision | null>(null);
   const [phase, setPhase] = useState<Phase>('idle');
@@ -93,7 +93,7 @@ function ExportModalDialog({ onClose }: { onClose: () => void }) {
     setNotice(null);
     try {
       const res = await exportTimeline(
-        { tracks, transitions, keyframes, mediaItems, aspectRatio, settings: exportSettings },
+        { tracks, transitions, keyframes, mediaItems, aspectRatio, settings: exportSettings, ducking, analyses },
         {
           signal: controller.signal,
           onProgress: (done, total) => setProgress({ done, total }),

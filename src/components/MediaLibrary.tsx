@@ -9,6 +9,10 @@ import { beatAnalysisFromDetection, parseBeatsJson, parseSrt, parseTranscriptJso
 import { audioEngine } from '../utils/audioEngine.ts';
 import { detectBeats } from '../utils/beatDetect.ts';
 import { generateMusicSyncSuggestions } from '../utils/musicSync.ts';
+import { alignScriptToAnalysis } from '../utils/scriptAlign.ts';
+import { getTranscriptionEngine } from '../utils/transcription.ts';
+import { encodeWav16kMono } from '../utils/wavEncode.ts';
+import type { TranscriptAnalysis } from '../types.ts';
 
 // ── ユーティリティ ────────────────────────────────────────────
 
@@ -317,10 +321,15 @@ const SORT_OPTIONS: { value: SortBy; label: string }[] = [
 
 export function MediaLibrary() {
   const { state, dispatch } = useEditorStore();
-  const { mediaItems, activeMediaTab, mediaSearch, mediaSortBy, analyses, tracks } = state;
+  const { mediaItems, activeMediaTab, mediaSearch, mediaSortBy, analyses, tracks, ducking } = state;
 
   const [selectedMediaId, setSelectedMediaId] = useState<string | null>(null);
   const [detectingMediaId, setDetectingMediaId] = useState<string | null>(null);
+  const [transcribingMediaId, setTranscribingMediaId] = useState<string | null>(null);
+  // DTW 補正 (Package 7a): DTW 時刻が約75ms早い実測への初期補正。既定ON
+  const [dtwShiftEnabled, setDtwShiftEnabled] = useState(true);
+  const [scriptForId, setScriptForId] = useState<string | null>(null);
+  const [scriptText, setScriptText] = useState('');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [importStatus, setImportStatus] = useState<{ message: string; type: 'info' | 'error' | 'success' } | null>(null);
@@ -419,6 +428,57 @@ export function MediaLibrary() {
     } finally {
       setDetectingMediaId(null);
     }
+  };
+
+  // ── 文字起こし (Package 7a: エンジン抽象化。実体は 7b のサイドカー) ──
+  const handleTranscribe = async (item: MediaItem) => {
+    if (transcribingMediaId) return;
+    const engine = getTranscriptionEngine();
+    if (!engine.isAvailable()) {
+      showAnalysisStatus(
+        '内蔵文字起こしは Tauri 版で有効になります。Web 版では解析JSON取込をご利用ください',
+        'info',
+      );
+      analysisJsonInputRef.current?.click();
+      return;
+    }
+    setTranscribingMediaId(item.id);
+    try {
+      const buffer = audioEngine.getBuffer(item.id) ?? await audioEngine.load(item);
+      if (!buffer) {
+        showAnalysisStatus(`「${item.name}」の音声を読み込めませんでした`, 'error');
+        return;
+      }
+      const channels: Float32Array[] = [];
+      for (let ch = 0; ch < buffer.numberOfChannels; ch++) channels.push(buffer.getChannelData(ch));
+      const wav = encodeWav16kMono(channels, buffer.sampleRate);
+      const analysis = await engine.transcribe({ mediaId: item.id, wav, language: 'ja' });
+      dispatch({ type: 'ADD_TRANSCRIPT_ANALYSIS', analysis });
+      showAnalysisStatus(`文字起こしが完了しました（字幕${analysis.cues.length}件）`, 'success');
+    } catch (err) {
+      showAnalysisStatus(
+        err instanceof Error ? err.message : '文字起こしに失敗しました',
+        'error',
+      );
+    } finally {
+      setTranscribingMediaId(null);
+    }
+  };
+
+  // ── 台本駆動アラインメント (Package 7a) ─────────────────────
+  const handleScriptApply = (target: TranscriptAnalysis) => {
+    const result = alignScriptToAnalysis(scriptText, target);
+    if (!result) {
+      showAnalysisStatus('台本を対応付けできませんでした（台本が空、または文字起こしに文字がありません）', 'error');
+      return;
+    }
+    dispatch({ type: 'ADD_TRANSCRIPT_ANALYSIS', analysis: result.analysis });
+    const s = result.stats;
+    showAnalysisStatus(
+      `台本版を作成しました（一致${s.equal} / 置換${s.substituted} / 補間${s.interpolated} / 削除${s.deleted}）`,
+      'success',
+    );
+    setScriptForId(null);
   };
 
   // ── 音ハメ自動カット提案 (Package 6) ────────────────────────
@@ -687,6 +747,18 @@ export function MediaLibrary() {
           >
             自動カット提案
           </button>
+          <label
+            className="analysis-check"
+            title="DTW単語時刻が強制アラインメントより約75ms早い実測への補正（実音声で要検証）"
+          >
+            <input
+              type="checkbox"
+              data-testid="dtw-shift-toggle"
+              checked={dtwShiftEnabled}
+              onChange={e => setDtwShiftEnabled(e.target.checked)}
+            />
+            DTW補正 +75ms
+          </label>
           <input
             ref={analysisJsonInputRef}
             data-testid="analysis-json-input"
@@ -712,6 +784,29 @@ export function MediaLibrary() {
             }}
           />
         </div>
+        <div className="analysis-row ducking-row">
+          <label className="analysis-check" title="発話区間ではBGM等の非発話素材を自動で下げる">
+            <input
+              type="checkbox"
+              data-testid="ducking-toggle"
+              checked={ducking.enabled}
+              onChange={e => dispatch({ type: 'SET_DUCKING', enabled: e.target.checked })}
+            />
+            発話中ダッキング
+          </label>
+          <input
+            type="range"
+            data-testid="ducking-amount"
+            min={-24}
+            max={0}
+            step={1}
+            value={ducking.amountDb}
+            disabled={!ducking.enabled}
+            onChange={e => dispatch({ type: 'SET_DUCKING', amountDb: Number(e.target.value) })}
+            title="発話中の減衰量"
+          />
+          <span className="analysis-row-main">{ducking.amountDb} dB</span>
+        </div>
         {mediaItems.filter(m => m.type === 'audio').map(item => (
           <div key={`detect-${item.id}`} className="analysis-row">
             <span className="analysis-row-main">♩ {item.name}</span>
@@ -723,6 +818,15 @@ export function MediaLibrary() {
               title="この音声素材のビートをブラウザ内で検出する"
             >
               {detectingMediaId === item.id ? '検出中…' : 'ビート検出'}
+            </button>
+            <button
+              className="analysis-row-btn"
+              data-testid={`transcribe-${item.id}`}
+              disabled={transcribingMediaId !== null}
+              onClick={() => void handleTranscribe(item)}
+              title="この音声素材を文字起こしする (Tauri版で有効)"
+            >
+              {transcribingMediaId === item.id ? '文字起こし中…' : '文字起こし'}
             </button>
           </div>
         ))}
@@ -741,26 +845,82 @@ export function MediaLibrary() {
           </div>
         ))}
         {analyses.transcripts.map(t => (
-          <div key={t.id} className="analysis-row">
-            <span className="analysis-row-main">
-              字幕 {mediaNameOf(t.mediaId)} — {t.cues.length}件（{t.engine}）
-            </span>
-            <button
-              className="analysis-row-btn primary"
-              data-testid="generate-subtitles-btn"
-              onClick={() => dispatch({ type: 'GENERATE_SUBTITLES', transcriptId: t.id })}
-              title="タイムラインへ字幕クリップを生成する"
-            >
-              字幕生成
-            </button>
-            <button
-              className="analysis-row-btn"
-              onClick={() => dispatch({ type: 'DELETE_ANALYSIS', kind: 'transcript', id: t.id })}
-              title="この文字起こしを削除"
-            >
-              削除
-            </button>
-          </div>
+          <React.Fragment key={t.id}>
+            <div className="analysis-row">
+              <span className="analysis-row-main">
+                字幕 {mediaNameOf(t.mediaId)} — {t.cues.length}件（{t.engine}）
+              </span>
+              <button
+                className="analysis-row-btn primary"
+                data-testid={`generate-subtitles-btn-${t.id}`}
+                onClick={() => dispatch({
+                  type: 'GENERATE_SUBTITLES',
+                  transcriptId: t.id,
+                  shiftSec: dtwShiftEnabled ? 0.075 : 0,
+                })}
+                title="タイムラインへ字幕クリップを生成する"
+              >
+                字幕生成
+              </button>
+              <button
+                className="analysis-row-btn"
+                data-testid={`subtitle-shift-minus-${t.id}`}
+                onClick={() => dispatch({ type: 'SHIFT_SUBTITLE_CLIPS', sourceId: t.id, deltaSec: -0.05 })}
+                title="この文字起こしの字幕クリップを50ms早める"
+              >
+                -50ms
+              </button>
+              <button
+                className="analysis-row-btn"
+                data-testid={`subtitle-shift-plus-${t.id}`}
+                onClick={() => dispatch({ type: 'SHIFT_SUBTITLE_CLIPS', sourceId: t.id, deltaSec: 0.05 })}
+                title="この文字起こしの字幕クリップを50ms遅らせる"
+              >
+                +50ms
+              </button>
+              <button
+                className="analysis-row-btn"
+                data-testid={`script-align-btn-${t.id}`}
+                onClick={() => setScriptForId(scriptForId === t.id ? null : t.id)}
+                title="台本テキストで字幕文を置き換える (時刻はASR由来)"
+              >
+                台本で置換
+              </button>
+              <button
+                className="analysis-row-btn"
+                onClick={() => dispatch({ type: 'DELETE_ANALYSIS', kind: 'transcript', id: t.id })}
+                title="この文字起こしを削除"
+              >
+                削除
+              </button>
+            </div>
+            {scriptForId === t.id && (
+              <div className="script-align-box">
+                <textarea
+                  data-testid="script-textarea"
+                  value={scriptText}
+                  onChange={e => setScriptText(e.target.value)}
+                  placeholder="台本テキストを貼り付けてください（文ごとに改行、または。で区切る）"
+                  rows={5}
+                />
+                <div className="script-align-actions">
+                  <button
+                    className="analysis-row-btn primary"
+                    data-testid="script-apply-btn"
+                    onClick={() => handleScriptApply(t)}
+                  >
+                    台本版を作成
+                  </button>
+                  <button
+                    className="analysis-row-btn"
+                    onClick={() => setScriptForId(null)}
+                  >
+                    閉じる
+                  </button>
+                </div>
+              </div>
+            )}
+          </React.Fragment>
         ))}
       </div>
 

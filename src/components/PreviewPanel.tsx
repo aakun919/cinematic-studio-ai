@@ -696,10 +696,14 @@ export function PreviewPanel() {
       if (selected) return selected;
     }
 
-    // 字幕クリップは通常タイトルより優先する (書き出し側 frameState と同じ規則)
-    const subtitleClip = textTrack.clips.find(c =>
-      c.subtitleCueId && currentTime >= c.startTime && currentTime <= (c.startTime + c.duration)
-    );
+    // 字幕クリップは通常タイトルより優先する (書き出し側 frameState と同じ規則:
+    // 重なった字幕セットでは開始時刻が最も遅いクリップを優先)
+    let subtitleClip: Clip | undefined;
+    textTrack.clips.forEach(c => {
+      const isSubtitle = c.subtitleCueId !== undefined || c.subtitleSourceId !== undefined;
+      if (!isSubtitle || currentTime < c.startTime || currentTime > c.startTime + c.duration) return;
+      if (!subtitleClip || c.startTime >= subtitleClip.startTime) subtitleClip = c;
+    });
     if (subtitleClip) return subtitleClip;
 
     // 再生ヘッド直下のテキストクリップ

@@ -5,7 +5,7 @@
 // 写像は audioEngine.planAudioSegments と同じ:
 //   タイムライン秒 = clip.startTime + (素材内秒 - clip.mediaStart)
 
-import type { Clip, SubtitleCue, SubtitleToken, TranscriptAnalysis } from '../types.ts';
+import type { Clip, SubtitleCue, SubtitleToken, Track, TranscriptAnalysis } from '../types.ts';
 import { SUBTITLE_STYLE } from './subtitleStyle.ts';
 
 /** 配置先クリップの位置情報 (字幕生成の基準) */
@@ -32,26 +32,39 @@ export function activeWordIndexAt(words: SubtitleToken[] | undefined, localTime:
   return -1;
 }
 
+export interface GenerateSubtitleOptions {
+  /**
+   * cue 時刻へ加える一律シフト (素材内秒、Package 7a)。
+   * DTW 単語時刻が強制アラインメントより約 75ms 早いという実測
+   * (TTS 素材由来の仮説) への補正に使う。クランプはシフト後に行う。
+   */
+  shiftSec?: number;
+}
+
 /**
  * TranscriptAnalysis から字幕 text クリップを生成する。
  * - 配置クリップの範囲外に完全に外れる cue はスキップする
  * - 部分的に重なる cue は範囲内へクランプする (トークンも同様)
- * - 生成クリップは subtitleCueId を持ち、再生成時に取り除ける
+ * - 生成クリップは subtitleCueId と subtitleSourceId を持ち、再生成時に取り除ける
  */
 export function generateSubtitleClips(
   analysis: TranscriptAnalysis,
   placement: ClipPlacement,
   trackId: string,
   idFactory: (cue: SubtitleCue) => string,
+  opts: GenerateSubtitleOptions = {},
 ): Clip[] {
+  const shift = opts.shiftSec ?? 0;
   const rangeStart = placement.mediaStart;
   const rangeEnd = placement.mediaStart + placement.duration;
   const clips: Clip[] = [];
 
   for (const cue of analysis.cues) {
-    if (cue.end <= rangeStart || cue.start >= rangeEnd) continue;
-    const clampedStart = Math.max(cue.start, rangeStart);
-    const clampedEnd = Math.min(cue.end, rangeEnd);
+    const cueStart = cue.start + shift;
+    const cueEnd = cue.end + shift;
+    if (cueEnd <= rangeStart || cueStart >= rangeEnd) continue;
+    const clampedStart = Math.max(cueStart, rangeStart);
+    const clampedEnd = Math.min(cueEnd, rangeEnd);
     if (clampedEnd <= clampedStart) continue;
 
     const startTime = mediaToTimeline(clampedStart, placement);
@@ -59,8 +72,8 @@ export function generateSubtitleClips(
 
     const words: SubtitleToken[] = [];
     for (const w of cue.words) {
-      const ws = Math.max(w.start, clampedStart);
-      const we = Math.min(w.end, clampedEnd);
+      const ws = Math.max(w.start + shift, clampedStart);
+      const we = Math.min(w.end + shift, clampedEnd);
       if (we <= ws) continue;
       words.push({ text: w.text, start: ws - clampedStart, end: we - clampedStart });
     }
@@ -89,9 +102,108 @@ export function generateSubtitleClips(
       textAlign: 'center',
       subtitleWords: words,
       subtitleCueId: cue.id,
+      subtitleSourceId: analysis.id,
     });
   }
   return clips;
+}
+
+// ── 字幕の微調整 (Package 7a) ────────────────────────────────
+
+export interface ShiftSubtitleOptions {
+  /** 対象の生成元 TranscriptAnalysis id */
+  sourceId?: string;
+  /** 単一クリップだけを対象にする場合の clip id */
+  clipId?: string;
+}
+
+function isShiftTarget(clip: Clip, opts: ShiftSubtitleOptions): boolean {
+  if (opts.clipId) return clip.id === opts.clipId;
+  if (opts.sourceId) return clip.subtitleSourceId === opts.sourceId;
+  return false;
+}
+
+/**
+ * 字幕クリップ群を一律 deltaSec だけずらす (純粋関数)。
+ * - 開始時刻が 0 未満にならない
+ * - 同トラックの対象外クリップと重ならない (対象同士は相対位置を保つ)
+ * - 許容範囲へクランプし、適用量が 0 なら元の tracks をそのまま返す
+ */
+export function shiftSubtitleClips(
+  tracks: Track[],
+  opts: ShiftSubtitleOptions,
+  deltaSec: number,
+): Track[] {
+  if (!Number.isFinite(deltaSec) || deltaSec === 0) return tracks;
+  let deltaMin = -Infinity;
+  let deltaMax = Infinity;
+  let found = false;
+
+  for (const track of tracks) {
+    const sorted = [...track.clips].sort((a, b) => a.startTime - b.startTime);
+    for (let i = 0; i < sorted.length; i++) {
+      const clip = sorted[i];
+      if (!isShiftTarget(clip, opts)) continue;
+      found = true;
+      deltaMin = Math.max(deltaMin, -clip.startTime);
+      // 直前の対象外クリップとの隙間。既に重なっているクリップは障害物にしない
+      // (タイトルと字幕が重なる既存配置でもシフトできるように)
+      for (let j = i - 1; j >= 0; j--) {
+        if (isShiftTarget(sorted[j], opts)) continue;
+        const prevEnd = sorted[j].startTime + sorted[j].duration;
+        if (prevEnd <= clip.startTime + 1e-9) {
+          deltaMin = Math.max(deltaMin, prevEnd - clip.startTime);
+          break;
+        }
+      }
+      // 直後の対象外クリップとの隙間 (重なっているものは同様に無視)
+      for (let j = i + 1; j < sorted.length; j++) {
+        if (isShiftTarget(sorted[j], opts)) continue;
+        if (sorted[j].startTime >= clip.startTime + clip.duration - 1e-9) {
+          deltaMax = Math.min(deltaMax, sorted[j].startTime - (clip.startTime + clip.duration));
+          break;
+        }
+      }
+    }
+  }
+  if (!found) return tracks;
+
+  const applied = Math.max(deltaMin, Math.min(deltaMax, deltaSec));
+  if (Math.abs(applied) < 1e-9) return tracks;
+
+  return tracks.map(track => ({
+    ...track,
+    clips: track.clips
+      .map(clip => isShiftTarget(clip, opts)
+        ? { ...clip, startTime: clip.startTime + applied }
+        : clip)
+      .sort((a, b) => a.startTime - b.startTime),
+  }));
+}
+
+/**
+ * テキスト編集時のカラオケトークン整合 (Package 7a)。
+ * 新テキストの文字数がトークン総文字数と一致すれば、トークンの
+ * 時刻と文字数を保ったまま文字だけを差し替える。一致しなければ
+ * トークンを解除する (カラオケなしの通常字幕になる)。
+ * 戻り値は Clip へマージする Partial。トークンが無い場合は空。
+ */
+export function reconcileSubtitleWords(clip: Clip, newText: string): Partial<Clip> {
+  const words = clip.subtitleWords;
+  if (!words || words.length === 0) return {};
+  const tokenChars = words.reduce((n, w) => n + Array.from(w.text).length, 0);
+  const newChars = Array.from(newText);
+  if (newChars.length !== tokenChars) {
+    return { subtitleWords: undefined };
+  }
+  let offset = 0;
+  const nextWords = words.map(w => {
+    const len = Array.from(w.text).length;
+    const text = newChars.slice(offset, offset + len).join('');
+    offset += len;
+    return { ...w, text };
+  });
+  return { subtitleWords: nextWords };
 }
 
 // ── SRT 書き出し ─────────────────────────────────────────────
@@ -132,7 +244,9 @@ export function cuesToSrt(cues: SrtCueInput[]): string {
 export function clipsToSrt(clips: Clip[]): string {
   const withText = clips.filter(c => c.text);
   const subtitleClips = withText.filter(
-    c => c.subtitleCueId !== undefined || (c.subtitleWords !== undefined && c.subtitleWords.length > 0),
+    c => c.subtitleCueId !== undefined
+      || c.subtitleSourceId !== undefined
+      || (c.subtitleWords !== undefined && c.subtitleWords.length > 0),
   );
   const targets = subtitleClips.length > 0 ? subtitleClips : withText;
   return cuesToSrt(

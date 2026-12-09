@@ -164,9 +164,15 @@ export function computeFrameState(
   }
 
   let text: TextLayerState | null = null;
-  // 字幕クリップは通常タイトルより優先する (重なった場合に字幕が隠れないため)
-  const subtitleClip = textTrack?.clips.find(c =>
-    c.subtitleCueId && time >= c.startTime && time <= c.startTime + c.duration);
+  // 字幕クリップは通常タイトルより優先する (重なった場合に字幕が隠れないため)。
+  // 複数の字幕セットが重なった場合 (ASR 版と台本版など) は、開始時刻が最も遅い
+  // (= より細かい区切りの、後から生成された) クリップを優先する。
+  let subtitleClip: Clip | undefined;
+  textTrack?.clips.forEach(c => {
+    const isSubtitle = c.subtitleCueId !== undefined || c.subtitleSourceId !== undefined;
+    if (!isSubtitle || time < c.startTime || time > c.startTime + c.duration) return;
+    if (!subtitleClip || c.startTime >= subtitleClip.startTime) subtitleClip = c;
+  });
   const textClip = subtitleClip ?? clipAt(textTrack, time);
   if (textClip && textClip.text) {
     const values = getInterpolatedClipValues(textClip, time, keyframes);

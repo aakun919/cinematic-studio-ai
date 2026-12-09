@@ -122,4 +122,47 @@ describe('Package 4 — planAudioMixdown (planAudioSegments の再利用)', () =
   it('ミュートトラックは計画から外れる', () => {
     assert.equal(planAudioMixdown([track({ muted: true })], [media()]).length, 0);
   });
+
+  it('ダッキング有効時は発話区間で非発話素材だけが減衰する (Package 7a)', () => {
+    const bgmMedia = media({ id: 'bgm', name: 'bgm.wav' });
+    const narrationMedia = media({ id: 'narration', name: 'narration.mp3' });
+    const bgmTrack = track({
+      id: 't-bgm',
+      clips: [clip({ id: 'bgm-clip', mediaId: 'bgm', trackId: 't-bgm', startTime: 0, duration: 20, mediaStart: 0, fadeIn: 0, fadeOut: 0 })],
+    });
+    const narrationTrack = track({
+      id: 't-narration',
+      muted: true, // 発話素材はミュートでも発話区間の基準になる
+      clips: [clip({ id: 'n-clip', mediaId: 'narration', trackId: 't-narration', startTime: 0, duration: 20, mediaStart: 0, fadeIn: 0, fadeOut: 0 })],
+    });
+    const analyses = {
+      beats: [],
+      transcripts: [{
+        id: 'tr-1', mediaId: 'narration', engine: 'whisperx', language: 'ja', createdAt: 0,
+        cues: [{ id: 'cue-1', start: 5, end: 8, text: 'あ', words: [] }],
+      }],
+    };
+    const entries = planAudioMixdown(
+      [bgmTrack, narrationTrack],
+      [bgmMedia, narrationMedia],
+      { settings: { enabled: true, amountDb: -12 }, analyses },
+    );
+    assert.equal(entries.length, 1); // ミュートのナレーションは計画外
+    const env = entries[0].envelope;
+    const duckGain = Math.pow(10, -12 / 20);
+    const at = (t: number) => env.find(p => Math.abs(p.time - t) < 1e-9)?.gain;
+    assert.equal(at(0), 1);
+    // 発話区間は前後 0.05 秒パディング込みで 4.95〜8.05、リリース完了は 8.35
+    assert.ok(Math.abs((at(4.95) ?? 0) - duckGain) < 1e-9);
+    assert.ok(Math.abs((at(8.05) ?? 0) - duckGain) < 1e-9);
+    assert.equal(at(8.35), 1);
+
+    // ダッキング無効なら従来どおりフェードのみ
+    const plain = planAudioMixdown(
+      [bgmTrack, narrationTrack],
+      [bgmMedia, narrationMedia],
+      { settings: { enabled: false, amountDb: -12 }, analyses },
+    );
+    assert.deepEqual(plain[0].envelope, [{ time: 0, gain: 1, type: 'set' }]);
+  });
 });

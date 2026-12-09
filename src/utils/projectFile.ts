@@ -13,8 +13,9 @@
 
 import type {
   EditorState, MediaItem, Track, Transition, Keyframe, ExportSettings,
-  BeatAnalysis, TranscriptAnalysis, ProjectAnalyses,
+  BeatAnalysis, TranscriptAnalysis, ProjectAnalyses, DuckingSettings,
 } from '../types.ts';
+import { DEFAULT_DUCKING_SETTINGS } from './ducking.ts';
 
 export const PROJECT_FILE_KIND = 'cinematic-studio-project';
 export const PROJECT_FILE_VERSION = 2;
@@ -31,6 +32,8 @@ export interface ProjectFile {
   exportSettings: ExportSettings;
   /** 音声解析結果 (Package 5)。v1 ファイルからの移行時は空 */
   analyses: ProjectAnalyses;
+  /** 発話中ダッキング設定 (Package 7a)。欠落時は既定値 */
+  ducking: DuckingSettings;
 }
 
 /** RESTORE_PROJECT アクションへ渡す、検証済みの状態スライス */
@@ -42,6 +45,7 @@ export interface ProjectStateSlice {
   keyframes: Keyframe[];
   exportSettings: ExportSettings;
   analyses: ProjectAnalyses;
+  ducking: DuckingSettings;
   totalDuration: number;
 }
 
@@ -84,6 +88,7 @@ export function serializeProject(state: EditorState, now: number = Date.now()): 
     keyframes: structuredClone(state.keyframes),
     exportSettings: { ...state.exportSettings },
     analyses: structuredClone(state.analyses),
+    ducking: { ...state.ducking },
   };
 }
 
@@ -131,6 +136,16 @@ function isValidTranscriptAnalysis(v: unknown): v is TranscriptAnalysis {
       && isFiniteNumber(w.end)));
 }
 
+/** ducking 設定を検証する。欠落・不正な項目は既定値へ寄せる (Package 7a) */
+export function parseDucking(raw: unknown): DuckingSettings {
+  if (!isRecord(raw)) return { ...DEFAULT_DUCKING_SETTINGS };
+  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_DUCKING_SETTINGS.enabled;
+  const amount = isFiniteNumber(raw.amountDb)
+    ? Math.min(0, Math.max(-24, raw.amountDb))
+    : DEFAULT_DUCKING_SETTINGS.amountDb;
+  return { enabled, amountDb: amount };
+}
+
 /** analyses を検証する。不正な要素だけを落とす (mediaItems と同じ方針) */
 function parseAnalyses(raw: unknown): ProjectAnalyses {
   if (!isRecord(raw)) return structuredClone(EMPTY_ANALYSES);
@@ -168,6 +183,7 @@ export function parseProjectFile(raw: unknown): ProjectFile | null {
     keyframes: raw.keyframes as Keyframe[],
     exportSettings: raw.exportSettings as unknown as ExportSettings,
     analyses: raw.version === 1 ? structuredClone(EMPTY_ANALYSES) : parseAnalyses(raw.analyses),
+    ducking: raw.version === 1 ? { ...DEFAULT_DUCKING_SETTINGS } : parseDucking(raw.ducking),
   };
 }
 
@@ -181,6 +197,7 @@ export function projectToStateSlice(file: ProjectFile): ProjectStateSlice {
     keyframes: structuredClone(file.keyframes),
     exportSettings: { ...file.exportSettings },
     analyses: structuredClone(file.analyses),
+    ducking: { ...file.ducking },
     totalDuration: computeTotalDuration(file.tracks),
   };
 }

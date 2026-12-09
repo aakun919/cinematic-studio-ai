@@ -22,9 +22,11 @@ import {
 } from 'mediabunny';
 import type {
   AspectRatio,
+  DuckingSettings,
   ExportSettings,
   Keyframe,
   MediaItem,
+  ProjectAnalyses,
   Track,
   Transition,
 } from '../types.ts';
@@ -55,6 +57,9 @@ export interface ExportJobInput {
   mediaItems: MediaItem[];
   aspectRatio: AspectRatio;
   settings: ExportSettings;
+  /** 発話中ダッキング (Package 7a)。analyses と両方ある場合のみ適用 */
+  ducking?: DuckingSettings;
+  analyses?: ProjectAnalyses;
 }
 
 export interface ExportResult {
@@ -190,7 +195,13 @@ export async function exportTimeline(
   };
 
   // 2. 音声ミックスダウン (映像より先に行い、失敗を早期に知る)
-  const mixEntries = planAudioMixdown(tracks, mediaItems);
+  const mixEntries = planAudioMixdown(
+    tracks,
+    mediaItems,
+    input.ducking && input.analyses
+      ? { settings: input.ducking, analyses: input.analyses }
+      : undefined,
+  );
   let audioBuffer: AudioBuffer | null = null;
   let audioCodec: 'aac' | 'opus' | null = null;
   if (mixEntries.length > 0) {

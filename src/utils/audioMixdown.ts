@@ -6,8 +6,11 @@
 // 同じ規則 (setValueAtTime / linearRampToValueAtTime の列) を
 // 純粋関数 fadeEnvelopePoints として切り出し、単体テスト可能にした。
 
-import type { MediaItem, Track } from '../types.ts';
+import type { DuckingSettings, MediaItem, ProjectAnalyses, Track } from '../types.ts';
 import { planAudioSegments, fadeGainAt, type AudioSegment } from './audioEngine.ts';
+import {
+  segmentEnvelopeWithDucking, speechRangesForState, transcriptSourceMediaIds,
+} from './ducking.ts';
 
 // ── フェードエンベロープ (純粋関数) ───────────────────────────
 
@@ -67,13 +70,32 @@ export interface MixdownEntry {
   envelope: FadePoint[];
 }
 
-/** タイムライン先頭 (0 秒) からの計画として planAudioSegments を再利用する */
-export function planAudioMixdown(tracks: Track[], mediaItems: MediaItem[]): MixdownEntry[] {
-  return planAudioSegments(tracks, mediaItems, 0).map(segment => ({
-    segment,
-    startAt: segment.delay,
-    envelope: fadeEnvelopePoints(segment),
-  }));
+export interface MixdownDucking {
+  settings: DuckingSettings;
+  analyses: ProjectAnalyses;
+}
+
+/**
+ * タイムライン先頭 (0 秒) からの計画として planAudioSegments を再利用する。
+ * ducking が渡された場合は発話区間で非発話素材のエンベロープへ
+ * ダッキングを乗算合成する (Package 7a)。
+ */
+export function planAudioMixdown(
+  tracks: Track[],
+  mediaItems: MediaItem[],
+  ducking?: MixdownDucking,
+): MixdownEntry[] {
+  const speechRanges = ducking?.settings.enabled
+    ? speechRangesForState(tracks, ducking.analyses)
+    : [];
+  const transcriptIds = ducking ? transcriptSourceMediaIds(ducking.analyses) : new Set<string>();
+  return planAudioSegments(tracks, mediaItems, 0).map(segment => {
+    const fade = fadeEnvelopePoints(segment);
+    const envelope = ducking
+      ? segmentEnvelopeWithDucking(segment, fade, speechRanges, ducking.settings, transcriptIds)
+      : fade;
+    return { segment, startAt: segment.delay, envelope };
+  });
 }
 
 // ── オフラインレンダリング (Web Audio) ────────────────────────

@@ -191,8 +191,15 @@ export class AudioEngine {
   /**
    * fromTime を起点にセグメント群をスケジュールする。
    * バッファ未取得のセグメントはスキップする (取得完了後に呼び出し側が再スケジュールする)。
+   * envelopes (clipId -> ポイント列) が渡されたセグメントは、その自動化を
+   * そのまま使う (Package 7a: ダッキング合成済みエンベロープで
+   * ミックスダウンと同一のポイント列を共有し、プレビュー/書き出しのパリティを保つ)。
    */
-  play(segments: AudioSegment[], fromTime: number): void {
+  play(
+    segments: AudioSegment[],
+    fromTime: number,
+    envelopes?: Map<string, { time: number; gain: number; type: 'set' | 'ramp' }[]>,
+  ): void {
     const ctx = this.ensureContext();
     if (!ctx || !this.master) return;
     this.stop();
@@ -214,6 +221,23 @@ export class AudioEngine {
       const gain = ctx.createGain();
       const tStart = anchor + seg.delay;
       const clipLike = { fadeIn: seg.fadeIn, fadeOut: seg.fadeOut, duration: seg.clipDuration };
+
+      const preset = envelopes?.get(seg.clipId);
+      if (preset && preset.length > 0) {
+        for (const point of preset) {
+          const at = tStart + point.time;
+          if (point.type === 'set') {
+            gain.gain.setValueAtTime(point.gain, at);
+          } else {
+            gain.gain.linearRampToValueAtTime(point.gain, at);
+          }
+        }
+        source.connect(gain);
+        gain.connect(this.master);
+        source.start(tStart, seg.mediaStart, audible + 0.05);
+        this.active.push({ source, gain });
+        continue;
+      }
 
       // フェードエンベロープ (セグメント先頭のゲイン → フェードイン完了 → フェードアウト)
       gain.gain.setValueAtTime(fadeGainAt(clipLike, seg.startOffset), tStart);

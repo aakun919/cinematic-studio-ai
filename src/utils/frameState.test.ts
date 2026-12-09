@@ -176,6 +176,26 @@ describe('Package 4 — computeFrameState (テキスト)', () => {
     const tracks = [textTrack([text])];
     assert.equal(computeFrameState(tracks, [], kfs, 2).text?.opacity, 0.5);
   });
+
+  it('重なった字幕セットでは開始時刻が遅い (後から生成された) 方が優先される (Package 7a)', () => {
+    const asr = clip({
+      id: 'sub-asr', trackId: 't-text', mediaId: '',
+      startTime: 1, duration: 16, text: 'それが音はめです',
+      subtitleCueId: 'cue-asr', subtitleSourceId: 'tr-asr',
+    });
+    const script = clip({
+      id: 'sub-script', trackId: 't-text', mediaId: '',
+      startTime: 3, duration: 2, text: 'それが音ハメです。',
+      subtitleCueId: 'cue-script', subtitleSourceId: 'tr-script',
+    });
+    const title = clip({
+      id: 'title', trackId: 't-text', mediaId: '',
+      startTime: 0, duration: 10, text: 'Title',
+    });
+    const tracks = [textTrack([title, asr, script])];
+    assert.equal(computeFrameState(tracks, [], [], 3.5).text?.clip.id, 'sub-script');
+    assert.equal(computeFrameState(tracks, [], [], 2).text?.clip.id, 'sub-asr');
+  });
 });
 
 describe('Package 4 — timelineDuration', () => {

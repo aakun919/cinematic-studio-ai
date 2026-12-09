@@ -10,7 +10,10 @@ import type {
 } from './types.ts';
 import { mockMediaItems, mockTracks, mockTransitions, mockKeyframes } from './mockData.ts';
 import type { ProjectStateSlice } from './utils/projectFile.ts';
-import { generateSubtitleClips } from './utils/subtitles.ts';
+import {
+  generateSubtitleClips, reconcileSubtitleWords, shiftSubtitleClips,
+} from './utils/subtitles.ts';
+import { DEFAULT_DUCKING_SETTINGS } from './utils/ducking.ts';
 import { splitClipAtTimes } from './utils/musicSync.ts';
 
 // ─── ヘルパー ────────────────────────────────────────────────
@@ -36,6 +39,17 @@ function takeSnapshot(state: EditorState): HistoryEntry {
     selectedTransitionId: state.selectedTransitionId,
     selectedKeyframeId: state.selectedKeyframeId,
   };
+}
+
+/**
+ * クリップ変更の適用。text が変わる場合はカラオケトークンの整合を取る
+ * (Package 7a: 文字数が合えばトークン文字を差し替え、合わなければ解除)。
+ */
+function applyClipChanges(clip: Clip, changes: Partial<Clip>): Clip {
+  if (changes.text !== undefined && changes.subtitleWords === undefined) {
+    return { ...clip, ...changes, ...reconcileSubtitleWords(clip, changes.text) };
+  }
+  return { ...clip, ...changes };
 }
 
 function pushHistory(state: EditorState): EditorState {
@@ -127,7 +141,10 @@ export type EditorAction =
   | { type: 'TOGGLE_BEAT_SNAP' }
   | { type: 'IMPORT_BEAT_ANALYSIS'; analysis: BeatAnalysis }
   | { type: 'IMPORT_TRANSCRIPT_ANALYSIS'; analysis: TranscriptAnalysis }
-  | { type: 'GENERATE_SUBTITLES'; transcriptId: string }
+  | { type: 'ADD_TRANSCRIPT_ANALYSIS'; analysis: TranscriptAnalysis }
+  | { type: 'GENERATE_SUBTITLES'; transcriptId: string; shiftSec?: number }
+  | { type: 'SHIFT_SUBTITLE_CLIPS'; sourceId?: string; clipId?: string; deltaSec: number }
+  | { type: 'SET_DUCKING'; enabled?: boolean; amountDb?: number }
   | { type: 'DELETE_ANALYSIS'; kind: 'beat' | 'transcript'; id: string }
   | { type: 'TOGGLE_TRACK_MUTE'; trackId: string }
   | { type: 'TOGGLE_TRACK_LOCK'; trackId: string }
@@ -177,6 +194,7 @@ export const initialState: EditorState = {
   snapEnabled: true,
   beatSnapEnabled: true,
   analyses: { beats: [], transcripts: [] },
+  ducking: { ...DEFAULT_DUCKING_SETTINGS },
   past: [],
   future: [],
   aiStatus: 'idle',
@@ -348,6 +366,44 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
       return { ...state, analyses: { ...state.analyses, transcripts }, saveStatus: 'unsaved' };
     }
 
+    case 'ADD_TRANSCRIPT_ANALYSIS': {
+      // 同じ素材の既存解析を残したまま追加する (台本版を並べて選べるように)
+      const transcripts = [
+        ...state.analyses.transcripts.filter(t => t.id !== action.analysis.id),
+        action.analysis,
+      ];
+      return { ...state, analyses: { ...state.analyses, transcripts }, saveStatus: 'unsaved' };
+    }
+
+    case 'SET_DUCKING': {
+      const ducking = {
+        enabled: action.enabled ?? state.ducking.enabled,
+        amountDb: action.amountDb !== undefined
+          ? Math.min(0, Math.max(-24, action.amountDb))
+          : state.ducking.amountDb,
+      };
+      return { ...state, ducking, saveStatus: 'unsaved' };
+    }
+
+    case 'SHIFT_SUBTITLE_CLIPS': {
+      const targetTrack = state.tracks.find(t => t.clips.some(c =>
+        (action.clipId ? c.id === action.clipId : c.subtitleSourceId === action.sourceId)));
+      if (targetTrack?.locked) return state;
+      const tracks = shiftSubtitleClips(
+        state.tracks,
+        { sourceId: action.sourceId, clipId: action.clipId },
+        action.deltaSec,
+      );
+      if (tracks === state.tracks) return state;
+      const s = pushHistory(state);
+      return {
+        ...s,
+        tracks,
+        totalDuration: computeTotalDuration(tracks),
+        saveStatus: 'unsaved',
+      };
+    }
+
     case 'DELETE_ANALYSIS': {
       const analyses = action.kind === 'beat'
         ? { ...state.analyses, beats: state.analyses.beats.filter(b => b.id !== action.id) }
@@ -386,12 +442,17 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
         { startTime: placement.startTime, mediaStart: placement.mediaStart, duration: placement.duration },
         targetTrackId,
         cue => `sub-${cue.id}`,
+        { shiftSec: action.shiftSec ?? 0 },
       );
-      // 同じ文字起こしから生成済みのクリップを取り除いてから足す (再生成)
+      // 同じ文字起こしから生成済みのクリップを取り除いてから足す (再生成)。
+      // subtitleSourceId が無い旧生成クリップは cue id でも判定する
       const cueIds = new Set(analysis.cues.map(c => c.id));
       tracks = tracks.map(t => {
         if (t.id !== targetTrackId) return t;
-        const kept = t.clips.filter(c => !(c.subtitleCueId && cueIds.has(c.subtitleCueId)));
+        const kept = t.clips.filter(c => !(
+          c.subtitleSourceId === analysis.id
+          || (c.subtitleSourceId === undefined && c.subtitleCueId && cueIds.has(c.subtitleCueId))
+        ));
         return { ...t, clips: [...kept, ...generated].sort((a, b) => a.startTime - b.startTime) };
       });
       return {
@@ -1019,7 +1080,7 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
         return {
           ...track,
           clips: track.clips.map(clip =>
-            clip.id === action.clipId ? { ...clip, ...action.changes } : clip
+            clip.id === action.clipId ? applyClipChanges(clip, action.changes) : clip
           ),
         };
       });
@@ -1034,7 +1095,7 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
       const tracks = s.tracks.map(track => ({
         ...track,
         clips: track.clips.map(clip =>
-          clip.id === action.clipId ? { ...clip, ...action.changes } : clip
+          clip.id === action.clipId ? applyClipChanges(clip, action.changes) : clip
         ),
       }));
       return { ...s, tracks, saveStatus: 'unsaved' };
@@ -1395,6 +1456,7 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
         keyframes: slice.keyframes,
         exportSettings: slice.exportSettings,
         analyses: slice.analyses,
+        ducking: slice.ducking,
         beatSnapEnabled: true,
         totalDuration: slice.totalDuration,
         currentTime: 0,

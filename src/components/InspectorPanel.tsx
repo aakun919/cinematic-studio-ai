@@ -628,6 +628,37 @@ function TextSection({ clip, disabled }: { clip: Clip; disabled: boolean }) {
         onReset={() => !disabled && commit({ fontSize: 36 })}
       />
 
+      {(clip.subtitleSourceId || clip.subtitleCueId) && (
+        <div className="inspector-row">
+          <span className="inspector-label">字幕タイミング</span>
+          <div className="inspector-row-controls" style={{ gap: 4, flexWrap: 'wrap' }}>
+            {[-100, -50, 50, 100].map(ms => (
+              <button
+                key={ms}
+                className="align-btn subtitle-nudge-btn"
+                data-testid={`subtitle-nudge-${ms > 0 ? 'plus' : 'minus'}-${Math.abs(ms)}`}
+                disabled={disabled}
+                onClick={() => dispatch({
+                  type: 'SHIFT_SUBTITLE_CLIPS',
+                  sourceId: clip.subtitleSourceId,
+                  clipId: clip.id,
+                  deltaSec: ms / 1000,
+                })}
+                title={`この字幕クリップを${Math.abs(ms)}ms${ms > 0 ? '遅らせる' : '早める'}`}
+              >
+                {ms > 0 ? `+${ms}` : `${ms}`}ms
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {(clip.subtitleSourceId || clip.subtitleCueId) && !(clip.subtitleWords && clip.subtitleWords.length > 0) && (
+        <div style={{ fontSize: '10.5px', color: 'var(--text-muted)', padding: '2px 0' }}>
+          カラオケ強調なし（テキスト編集で文字数が変わると解除されます。再生成で復旧できます）
+        </div>
+      )}
+
       <div className="inspector-row">
         <span className="inspector-label">Align</span>
         <div className="inspector-row-controls">

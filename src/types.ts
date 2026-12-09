@@ -67,6 +67,8 @@ export interface Clip {
   subtitleWords?: SubtitleToken[];
   /** 生成元 cue の id。再生成時に古い生成クリップを取り除くための印 */
   subtitleCueId?: string;
+  /** 生成元 TranscriptAnalysis の id (Package 7a: 一括シフト・再生成の対象特定) */
+  subtitleSourceId?: string;
 }
 
 // ── 音声解析 (Package 5: 音ハメ・字幕) ──────────────────────
@@ -113,6 +115,13 @@ export interface TranscriptAnalysis {
 export interface ProjectAnalyses {
   beats: BeatAnalysis[];
   transcripts: TranscriptAnalysis[];
+}
+
+/** 発話中ダッキング設定 (Package 7a) */
+export interface DuckingSettings {
+  enabled: boolean;
+  /** 発話中の減衰量 (dB、-24〜0)。0 は減衰なし */
+  amountDb: number;
 }
 
 export interface Track {
@@ -219,6 +228,7 @@ export interface EditorState {
   snapEnabled: boolean; // スナップ吸着の有効/無効
   beatSnapEnabled: boolean; // ビート時刻への吸着の有効/無効 (Package 5)
   analyses: ProjectAnalyses; // 音声解析結果 (Package 5)
+  ducking: DuckingSettings; // 発話中ダッキング (Package 7a)
   // Undo / Redo
   past: HistoryEntry[];
   future: HistoryEntry[];
