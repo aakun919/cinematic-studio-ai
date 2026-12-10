@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,7 +25,8 @@ import { applyEditBatch, addCaptions, updateCaptions } from './editOps.ts';
 import { buildTools, callTool, type ToolContext } from './tools.ts';
 
 function makeRoot(): string {
-  return mkdtempSync(join(tmpdir(), 'cinematic-mcp-test-'));
+  // macOS の tmpdir は /private へのシンボリックリンク経由のため、実体パスで返す
+  return realpathSync(mkdtempSync(join(tmpdir(), 'cinematic-mcp-test-')));
 }
 
 function makeContext(root: string): ToolContext {
