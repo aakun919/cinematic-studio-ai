@@ -21,7 +21,12 @@ if [ ! -f "src-tauri/icons/icon.icns" ]; then
 fi
 
 echo "== Tauri ビルド =="
-npm run tauri:build
+# DMG 作成は Finder の AppleScript を使うため、SSH 等の非 GUI セッションでは
+# タイムアウトして失敗する (2026-12-10 実測)。アプリ本体 (.app) だけを
+# 作る。DMG が必要な場合は GUI セッションで
+#   npm run tauri:build -- --bundles dmg
+# を実行する。
+npm run tauri:build -- --bundles app
 
 APP="$(find src-tauri/target/release/bundle -name '*.app' -maxdepth 3 | head -1)"
 echo "== 完了 =="

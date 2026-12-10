@@ -107,6 +107,52 @@ describe('Package 7b — parseWhisperCppJson (実出力)', () => {
     assert.ok(analysis.cues[1].start >= 5.0);
   });
 
+  it('2パス形式: 発話区間と重ならない幻聴 cue は除去される', () => {
+    // Mac 実測 (2026-12-10): 音楽のみ素材で turbo が
+    // 「チャンネル登録をお願いいたします」を幻聴した実出力の形
+    const hallucination = {
+      result: { language: 'ja' },
+      transcription: [{
+        timestamps: { from: '00:00:00,000', to: '00:00:19,960' },
+        offsets: { from: 0, to: 19960 },
+        text: 'チャンネル登録をお願いいたします',
+        tokens: [
+          { text: '[_BEG_]', offsets: { from: 0, to: 0 }, id: 50364, p: 1, t_dtw: -1 },
+          { text: 'チャンネル登録をお願いいたします', offsets: { from: 0, to: 19960 }, id: 1, p: 0.88, t_dtw: 1890 },
+        ],
+      }],
+    };
+    // VAD パスが発話なし (空配列) → null
+    assert.equal(parseWhisperCppJson({ main: hallucination, speechRanges: [] }, 'm'), null);
+    // 発話区間が重なれば残る
+    const kept = parseWhisperCppJson({ main: hallucination, speechRanges: [[0, 20]] }, 'm', 7);
+    assert.ok(kept);
+    assert.equal(kept.cues[0].text, 'チャンネル登録をお願いいたします');
+    // speechRanges 無し (単一パス互換) では従来どおり残る
+    assert.ok(parseWhisperCppJson(hallucination, 'm', 7));
+  });
+
+  it('2パス形式: 発話区間外の cue だけが落ちる', () => {
+    const raw = {
+      transcription: [
+        {
+          offsets: { from: 0, to: 1000 },
+          text: ' あ',
+          tokens: [{ text: 'あ', offsets: { from: 0, to: 300 }, id: 1, p: 0.9, t_dtw: 30 }],
+        },
+        {
+          offsets: { from: 10000, to: 11000 },
+          text: ' い',
+          tokens: [{ text: 'い', offsets: { from: 10000, to: 10300 }, id: 2, p: 0.9, t_dtw: 1030 }],
+        },
+      ],
+    };
+    const analysis = parseWhisperCppJson({ main: raw, speechRanges: [[0, 1.2]] }, 'm', 3);
+    assert.ok(analysis);
+    assert.equal(analysis.cues.length, 1);
+    assert.equal(analysis.cues[0].text, 'あ');
+  });
+
   it('使えない入力は null', () => {
     assert.equal(parseWhisperCppJson(null, 'm'), null);
     assert.equal(parseWhisperCppJson('not json', 'm'), null);

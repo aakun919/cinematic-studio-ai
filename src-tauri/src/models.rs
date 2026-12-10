@@ -51,6 +51,38 @@ pub fn find_model(id: &str) -> Option<&'static ModelSpec> {
     MODEL_CATALOG.iter().find(|m| m.id == id)
 }
 
+/// VAD (発話区間検出) モデル。文字起こしの幻聴対策として 2 パス実行の
+/// 1 パス目で発話区間だけを取り、2 パス目 (VAD なし) の cue を
+/// その区間で絞る。VAD 有効時の t_dtw は除去区間ぶんずれるため、
+/// 時刻は 2 パス目から取る (Mac 実測 2026-12-10)。
+/// 出典: https://huggingface.co/ggml-org/whisper-vad (2026-12-10 取得・実測)
+pub const VAD_MODEL: ModelSpec = ModelSpec {
+    id: "silero-vad",
+    label: "Silero VAD（発話区間検出）",
+    file_name: "ggml-silero-v6.2.0.bin",
+    size_bytes: 885_098,
+    sha256: "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
+    dtw_preset: "",
+};
+
+pub fn vad_model_url() -> String {
+    format!(
+        "https://huggingface.co/ggml-org/whisper-vad/resolve/main/{}",
+        VAD_MODEL.file_name
+    )
+}
+
+/// VAD モデルが検証済みの状態で存在するか。
+pub fn vad_model_ready(models_dir: &Path) -> bool {
+    let path = model_path(models_dir, &VAD_MODEL);
+    match file_len(&path) {
+        Some(len) if len == VAD_MODEL.size_bytes => {
+            sha256_file_hex(&path).map(|h| h == VAD_MODEL.sha256).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
 pub fn model_url(spec: &ModelSpec) -> String {
     format!(
         "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
@@ -167,6 +199,17 @@ mod tests {
             assert!(spec.file_name.ends_with(".bin"));
         }
         assert_eq!(MODEL_CATALOG[0].id, "large-v3-turbo-q5_0");
+    }
+
+    #[test]
+    fn vad_model_spec_well_formed() {
+        assert!(is_valid_sha256_hex(VAD_MODEL.sha256));
+        assert!(VAD_MODEL.size_bytes > 0);
+        assert!(vad_model_url().ends_with("ggml-silero-v6.2.0.bin"));
+        let dir = std::env::temp_dir().join(format!("cinematic-vad-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!vad_model_ready(&dir));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

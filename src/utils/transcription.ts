@@ -311,11 +311,32 @@ interface CharToken {
   end: number;
 }
 
+/** 発話区間との重なり判定で cue を残す際のパディング (秒) */
+export const SPEECH_RANGE_PAD_SEC = 0.3;
+
+function parseSpeechRanges(v: unknown): [number, number][] | null {
+  if (!Array.isArray(v)) return null;
+  const ranges: [number, number][] = [];
+  for (const item of v) {
+    if (!Array.isArray(item) || item.length < 2) continue;
+    const from = finiteNumber(item[0]);
+    const to = finiteNumber(item[1]);
+    if (from !== null && to !== null && to > from) ranges.push([from, to]);
+  }
+  return ranges;
+}
+
 /**
  * whisper.cpp の -ojf JSON を TranscriptAnalysis へ変換する。
  * トークンは文字単位へ再編し、文末句読点・0.8 秒超のギャップ・
  * セグメント境界で cue を分ける。文字・数字を含まない cue
  * (音楽区間の「♪~」等の幻聴) は除去する。使えない入力には null。
+ *
+ * Tauri バックエンドの 2 パス実行では { main, speechRanges } 形式で
+ * 渡る: speechRanges (VAD パスの発話区間、秒) と重ならない cue は
+ * 音楽区間の幻聴として除去する (Mac 実測 2026-12-10:
+ * 音楽のみ素材で「チャンネル登録をお願いいたします」を幻聴)。
+ * speechRanges が空配列なら発話なしとして null を返す。
  */
 export function parseWhisperCppJson(
   raw: unknown,
@@ -326,6 +347,11 @@ export function parseWhisperCppJson(
   let data: unknown = raw;
   if (typeof raw === 'string') {
     try { data = JSON.parse(raw); } catch { return null; }
+  }
+  let speechRanges: [number, number][] | null = null;
+  if (isRecord(data) && isRecord(data.main) && Array.isArray(data.main.transcription)) {
+    speechRanges = parseSpeechRanges(data.speechRanges);
+    data = data.main;
   }
   if (!isRecord(data) || !Array.isArray(data.transcription)) return null;
 
@@ -371,14 +397,19 @@ export function parseWhisperCppJson(
   }
   flush();
 
-  if (cues.length === 0) return null;
-  cues.sort((a, b) => a.start - b.start);
+  const kept = speechRanges === null
+    ? cues
+    : cues.filter(cue => speechRanges.some(
+        ([from, to]) => cue.end >= from - SPEECH_RANGE_PAD_SEC && cue.start <= to + SPEECH_RANGE_PAD_SEC,
+      ));
+  if (kept.length === 0) return null;
+  kept.sort((a, b) => a.start - b.start);
   return {
     id: `transcript-whispercpp-${mediaId}-${now}`,
     mediaId,
     engine: engineLabel,
     language,
-    cues,
+    cues: kept,
     createdAt: now,
   };
 }

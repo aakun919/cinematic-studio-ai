@@ -10,8 +10,8 @@ mod transcribe;
 
 use futures_util::StreamExt;
 use models::{
-    find_model, model_info, model_path, model_url, part_path, resume_offset, ModelInfo,
-    MODEL_CATALOG,
+    find_model, model_info, model_path, model_url, part_path, resume_offset, vad_model_ready,
+    vad_model_url, ModelInfo, MODEL_CATALOG, VAD_MODEL,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -226,6 +226,33 @@ fn save_temp_wav(app: AppHandle, bytes: Vec<u8>) -> Result<String, String> {
     Ok(path.to_string_lossy().to_string())
 }
 
+/// VAD モデルを用意する。無い場合は取得を試み、失敗したら None
+/// (その場合は VAD なし単一パスへフォールバックする)。
+async fn ensure_vad_model(dir: &PathBuf) -> Option<PathBuf> {
+    let path = model_path(dir, &VAD_MODEL);
+    if vad_model_ready(dir) {
+        return Some(path);
+    }
+    let client = reqwest::Client::builder().build().ok()?;
+    let resp = client.get(vad_model_url()).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() as u64 != VAD_MODEL.size_bytes {
+        return None;
+    }
+    let part = part_path(dir, &VAD_MODEL);
+    std::fs::write(&part, &bytes).ok()?;
+    let actual = models::sha256_file_hex(&part).ok()?;
+    if actual != VAD_MODEL.sha256 {
+        let _ = std::fs::remove_file(&part);
+        return None;
+    }
+    std::fs::rename(&part, &path).ok()?;
+    Some(path)
+}
+
 #[tauri::command]
 async fn transcribe(
     app: AppHandle,
@@ -246,40 +273,113 @@ async fn transcribe(
     let wav_bytes =
         std::fs::read(&wav_path).map_err(|e| format!("一時WAVを読めませんでした: {}", e))?;
     let duration_sec = transcribe::wav_duration_sec(&wav_bytes).unwrap_or(0.0);
-    let out_base = format!("{}.out", wav_path);
-    let out_json = format!("{}.json", out_base);
-
     let sidecar = transcribe::resolve_sidecar_path();
-    let args = transcribe::whisper_args(
-        &mpath.to_string_lossy(),
-        &wav_path,
-        &language,
-        spec.dtw_preset,
-        &out_base,
-        transcribe::thread_count(),
-    );
+    let threads = transcribe::thread_count();
+    let vad_path = ensure_vad_model(&dir).await;
 
     state.transcribe_cancelled.store(false, Ordering::SeqCst);
     let child_handle = state.transcribe_child.clone();
-    let app_clone = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        run_whisper_cli(&app_clone, &child_handle, &sidecar, &args, duration_sec)
-    })
-    .await
-    .map_err(|e| format!("文字起こしタスクが異常終了しました: {}", e))?;
+
+    // 2 パス実行: VAD パスで発話区間を取り、本パス (VAD なし) の
+    // cue をフロント側でその区間に絞る (音楽のみ素材の幻聴対策)。
+    // VAD モデルが無い場合は本パスのみ。
+    let two_pass = vad_path.is_some();
+    let mut speech_ranges: Option<Vec<(f64, f64)>> = None;
+
+    let run = |out_base: String, vad: Option<String>, progress_offset: u32, progress_scale: f64| {
+        let args = transcribe::whisper_args(
+            &mpath.to_string_lossy(),
+            &wav_path,
+            &language,
+            spec.dtw_preset,
+            &out_base,
+            threads,
+            vad.as_deref(),
+        );
+        let app_clone = app.clone();
+        let child = child_handle.clone();
+        let sidecar2 = sidecar.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            run_whisper_cli(
+                &app_clone,
+                &child,
+                &sidecar2,
+                &args,
+                duration_sec,
+                progress_offset,
+                progress_scale,
+            )
+        })
+    };
+
+    let read_out = |out_base: &str| -> Result<String, String> {
+        let out_json = format!("{}.json", out_base);
+        let text = std::fs::read_to_string(&out_json)
+            .map_err(|e| format!("文字起こし結果を読めませんでした: {}", e))?;
+        let _ = std::fs::remove_file(&out_json);
+        Ok(text)
+    };
+
+    let mut main_text: Option<String> = None;
+    let mut failure: Option<String> = None;
+
+    if two_pass {
+        let vad_base = format!("{}.vad", wav_path);
+        let vad_str = vad_path.as_ref().map(|p| p.to_string_lossy().to_string());
+        match run(vad_base.clone(), vad_str, 0, 0.5).await {
+            Ok(Ok(())) => match read_out(&vad_base) {
+                Ok(vad_text) => {
+                    speech_ranges = Some(transcribe::extract_speech_ranges(&vad_text));
+                }
+                Err(_) => {
+                    speech_ranges = None; // VAD 結果が読めなければ単一パス扱い
+                }
+            },
+            Ok(Err(msg)) => {
+                if state.transcribe_cancelled.load(Ordering::SeqCst) {
+                    failure = Some(msg);
+                } else {
+                    speech_ranges = None; // VAD パス失敗時は本パスへフォールバック
+                }
+            }
+            Err(e) => {
+                failure = Some(format!("文字起こしタスクが異常終了しました: {}", e));
+            }
+        }
+    }
+
+    if failure.is_none() {
+        let out_base = format!("{}.out", wav_path);
+        let (offset, scale) = if two_pass { (50, 0.5) } else { (0, 1.0) };
+        match run(out_base.clone(), None, offset, scale).await {
+            Ok(Ok(())) => match read_out(&out_base) {
+                Ok(text) => main_text = Some(text),
+                Err(msg) => failure = Some(msg),
+            },
+            Ok(Err(msg)) => failure = Some(msg),
+            Err(e) => {
+                failure = Some(format!("文字起こしタスクが異常終了しました: {}", e));
+            }
+        }
+    }
 
     let _ = std::fs::remove_file(&wav_path);
-    match result {
-        Ok(()) => {
-            let text = std::fs::read_to_string(&out_json)
-                .map_err(|e| format!("文字起こし結果を読めませんでした: {}", e))?;
-            let _ = std::fs::remove_file(&out_json);
-            Ok(text)
+    if let Some(msg) = failure {
+        return Err(msg);
+    }
+    let main_text = main_text.ok_or_else(|| "文字起こし結果が空でした".to_string())?;
+
+    match speech_ranges {
+        Some(ranges) => {
+            let main_value: serde_json::Value = serde_json::from_str(&main_text)
+                .map_err(|e| format!("文字起こし結果を解釈できませんでした: {}", e))?;
+            let wrapper = serde_json::json!({
+                "main": main_value,
+                "speechRanges": ranges.iter().map(|(f, t)| vec![f, t]).collect::<Vec<_>>(),
+            });
+            Ok(wrapper.to_string())
         }
-        Err(msg) => {
-            let _ = std::fs::remove_file(&out_json);
-            Err(msg)
-        }
+        None => Ok(main_text),
     }
 }
 
@@ -289,6 +389,8 @@ fn run_whisper_cli(
     sidecar: &PathBuf,
     args: &[String],
     duration_sec: f64,
+    progress_offset: u32,
+    progress_scale: f64,
 ) -> Result<(), String> {
     let mut child = Command::new(sidecar)
         .args(args)
@@ -336,7 +438,12 @@ fn run_whisper_cli(
                 if let Some(p) = percent {
                     if p > last_percent {
                         last_percent = p;
-                        let _ = app.emit("transcribe-progress", TranscribeProgress { percent: p });
+                        let scaled =
+                            (progress_offset as f64 + p as f64 * progress_scale).round() as u32;
+                        let _ = app.emit(
+                            "transcribe-progress",
+                            TranscribeProgress { percent: scaled.min(100) },
+                        );
                     }
                 }
             }

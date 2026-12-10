@@ -4,8 +4,12 @@
 // - -ojf: トークンを JSON に含める (無印 -oj ではトークンが出ない)
 // - -dtw <preset>: トークン時刻 (t_dtw, センチ秒)
 // - -nfa: flash attention 有効だと DTW が無効化されるため必須
-// - --vad は使わない: 有効時はトークン時刻が VAD 除去区間ぶん
-//   累積的にずれることを実測したため (幻聴対策はフロント側パーサー)
+// - 幻聴対策は 2 パス実行 (Mac 実測 2026-12-10):
+//   音楽のみ素材で turbo が「チャンネル登録をお願いいたします」を
+//   幻聴した (-nth 0.3 でも抑制不可)。--vad 有効時は幻聴が消えるが
+//   t_dtw が除去区間ぶん累積的にずれる (平均 -444ms) ため、
+//   1 パス目 (--vad) で発話区間 (セグメント offsets、元タイムライン)
+//   だけを取り、2 パス目 (VAD なし) の cue をその区間で絞る。
 // - -nth 0.6: 無音判定しきい値 (既定値だが明示する)
 
 use std::path::PathBuf;
@@ -69,6 +73,7 @@ pub fn thread_count() -> usize {
 }
 
 /// whisper-cli の引数を組み立てる (純粋関数)。
+/// vad_model_path が Some のときは発話区間検出パス (--vad) になる。
 pub fn whisper_args(
     model_path: &str,
     wav_path: &str,
@@ -76,8 +81,9 @@ pub fn whisper_args(
     dtw_preset: &str,
     out_base: &str,
     threads: usize,
+    vad_model_path: Option<&str>,
 ) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "-m".into(),
         model_path.into(),
         "-f".into(),
@@ -95,7 +101,38 @@ pub fn whisper_args(
         "-pp".into(),
         "-nth".into(),
         "0.6".into(),
-    ]
+    ];
+    if let Some(vad) = vad_model_path {
+        args.push("--vad".into());
+        args.push("-vm".into());
+        args.push(vad.into());
+    }
+    args
+}
+
+/// VAD パスの JSON から発話区間 (秒) を取り出す (純粋関数)。
+/// セグメント offsets は元タイムライン基準 (ms) であることを
+/// Mac 実測で確認済み。読めない場合は空を返す。
+pub fn extract_speech_ranges(json_text: &str) -> Vec<(f64, f64)> {
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(json_text) else {
+        return Vec::new();
+    };
+    let Some(segments) = data.get("transcription").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
+    for seg in segments {
+        let Some(offsets) = seg.get("offsets") else { continue };
+        let from = offsets.get("from").and_then(|v| v.as_f64());
+        let to = offsets.get("to").and_then(|v| v.as_f64());
+        if let (Some(f), Some(t)) = (from, to) {
+            if t > f {
+                ranges.push((f / 1000.0, t / 1000.0));
+            }
+        }
+    }
+    ranges.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    ranges
 }
 
 /// stderr の進捗行 "whisper_print_progress_callback: progress = 42%" を読む。
@@ -216,10 +253,29 @@ mod tests {
 
     #[test]
     fn whisper_args_shape() {
-        let args = whisper_args("m.bin", "a.wav", "ja", "large.v3.turbo", "out", 4);
+        let args = whisper_args("m.bin", "a.wav", "ja", "large.v3.turbo", "out", 4, None);
         assert!(args.windows(2).any(|w| w == ["-dtw", "large.v3.turbo"]));
         assert!(args.contains(&"-nfa".to_string()));
         assert!(args.contains(&"-ojf".to_string()));
         assert!(!args.contains(&"--vad".to_string()));
+        let vad_args = whisper_args("m.bin", "a.wav", "ja", "large.v3.turbo", "out", 4, Some("vad.bin"));
+        assert!(vad_args.windows(2).any(|w| w == ["-vm", "vad.bin"]));
+        assert!(vad_args.contains(&"--vad".to_string()));
+    }
+
+    #[test]
+    fn speech_ranges_extraction() {
+        let json = r#"{"transcription":[
+            {"offsets":{"from":4200,"to":7560},"text":"b"},
+            {"offsets":{"from":0,"to":3540},"text":"a"},
+            {"offsets":{"from":9000,"to":9000},"text":"zero"},
+            {"text":"no offsets"}
+        ]}"#;
+        assert_eq!(
+            extract_speech_ranges(json),
+            vec![(0.0, 3.54), (4.2, 7.56)]
+        );
+        assert!(extract_speech_ranges("not json").is_empty());
+        assert!(extract_speech_ranges(r#"{"transcription":[]}"#).is_empty());
     }
 }
