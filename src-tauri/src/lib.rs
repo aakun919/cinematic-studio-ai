@@ -5,8 +5,11 @@
 // - save_temp_wav / transcribe / cancel_transcribe
 // 進捗は "model-download-progress" と "transcribe-progress" イベントで通知する。
 
+mod mcp;
 mod models;
 mod transcribe;
+
+pub use mcp::run_mcp_sidecar;
 
 use futures_util::StreamExt;
 use models::{
